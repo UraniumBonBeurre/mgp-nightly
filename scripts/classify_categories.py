@@ -27,7 +27,7 @@ from settings import GOOGLE_AI_API_KEY  # noqa: E402
 
 BATCH = 200
 # Modèle complet d'abord : quelques dizaines d'appels seulement (une fois par catégorie), la précision prime.
-MODELS = ("gemini-3.5-flash", "gemini-3.1-flash-lite")
+MODELS = ("gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-flash-latest")
 
 
 def descriptive(category: str) -> bool:

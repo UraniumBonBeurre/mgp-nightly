@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from settings import GOOGLE_AI_API_KEY, SUPABASE_KEY, SUPABASE_URL  # noqa: E402
 
 BATCH = 600                                              # produits par appel (~22 000 + 9 000 jetons)
-MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite")  # le second en secours (surcharge, quota)
+MODELS = ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-lite-latest")  # suivants en secours (surcharge, quota, modèle retiré) ; le dernier est un alias toujours en service
 WORKERS = 3                                              # appels simultanés (~8 appels/min, sous la limite gratuite)
 API = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
 
@@ -79,8 +79,9 @@ def ask_gemini(prompt: str, slugs: list[str], models: tuple[str, ...] = MODELS) 
         },
     }
     last = None
+    skip = 0                                             # modèles retirés ou inconnus (404) : on passe au suivant
     for attempt in range(7):
-        model = models[min(attempt // 3, len(models) - 1)]
+        model = models[min(attempt // 3 + skip, len(models) - 1)]
         req = urllib.request.Request(API.format(model), data=json.dumps(body).encode(), method="POST",
                                      headers={"x-goog-api-key": GOOGLE_AI_API_KEY, "Content-Type": "application/json"})
         try:
@@ -92,6 +93,9 @@ def ask_gemini(prompt: str, slugs: list[str], models: tuple[str, ...] = MODELS) 
             last = f"{model} {e.code}"
             if e.code in (429, 500, 503):
                 time.sleep(min(120, 5 * 2 ** attempt) + random.uniform(0, 3))   # attente exponentielle
+                continue
+            if e.code == 404 and attempt // 3 + skip < len(models) - 1:    # modèle retiré par Google : secours tout de suite
+                skip += 1
                 continue
             raise RuntimeError(f"Gemini {e.code}: {e.read().decode()[:200]}") from None
         except (KeyError, IndexError, json.JSONDecodeError, TimeoutError, urllib.error.URLError) as e:

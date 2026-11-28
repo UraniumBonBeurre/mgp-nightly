@@ -44,7 +44,7 @@ RAYONS = {
     "mode": "fashion, clothing, shoes", "animaux": "pet supplies", "autres": "other products",
 }
 # Groupes qui ne concernent pas une vente de produit (cartes de fidélité, abonnements, taux nul technique)
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")   # 3.5 : quota disponible (23/11)
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest")   # 3.5 : quota disponible (23/11)
 NOT_PRODUCT = ("CARTE", "RENOUVEL", "FIX", "NO_RATE", "ABONNEMENT", "SUBSCRIPTION", "NEWSLETTER", "LEAD")
 
 

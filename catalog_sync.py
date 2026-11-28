@@ -264,7 +264,7 @@ VIEW_LANGS = {"fr": ("fr", "en"), "uk": ("en",), "us": ("en",), "de": ("de",), "
 SOURCE_LANG = {"fr": "fr", "uk": "en", "us": "en", "de": "de", "it": "it", "es": "es"}
 LANG_NAME = {"fr": "French", "en": "English", "de": "German", "it": "Italian", "es": "Spanish"}
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent"
-GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")     # 3.5 d'abord : quota disponible (23/11)
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-flash-lite-latest")  # 3.5 d'abord (quota, 23/11) ; alias en dernier secours
 
 
 def gemini_translate(lang: str, pairs: list[tuple[str, str]]) -> dict[int, tuple[str, str]]:
@@ -282,7 +282,7 @@ def gemini_translate(lang: str, pairs: list[tuple[str, str]]) -> dict[int, tuple
         "responseSchema": {"type": "ARRAY", "items": {"type": "OBJECT", "required": ["i", "t", "d"], "properties": {
             "i": {"type": "INTEGER"}, "t": {"type": "STRING"}, "d": {"type": "STRING"}}}}}}
     last = None
-    for attempt in range(4):
+    for attempt in range(6):
         model = GEMINI_MODELS[min(attempt // 2, len(GEMINI_MODELS) - 1)]
         req = urllib.request.Request(GEMINI_API.format(model), data=json.dumps(body).encode(), method="POST",
                                      headers={"x-goog-api-key": key, "Content-Type": "application/json"})
@@ -604,13 +604,76 @@ def title_score(title: str | None, brand: str | None) -> int:
         + (1 if brand and brand.lower() in t.lower() else 0)
 
 
-def tidy_title(title: str) -> str:
-    """Titre réduit à des références en minuscules (« rh8p12bs », « iks 41ve01 ») → majuscules."""
-    toks = title.split()
-    if (0 < len(toks) <= 3 and all(re.fullmatch(r"[a-z0-9-]+", t) for t in toks)
-            and any(re.search(r"\d", t) and re.search(r"[a-z]", t) for t in toks)):
-        return " ".join(t if t in _COLOURS else t.upper() for t in toks)
-    return title
+def tidy_title(title: str, brand: str | None = None) -> str:
+    """Titre affiché, nettoyé (26/11, défauts relevés par les visiteurs testeurs) :
+    - références en minuscules (« rh8p12bs », « iks 41ve01 ») → majuscules ;
+    - ® et ™ retirés (« DualSense® », « PS5™ ») ; espaces doublés, espace avant une virgule, parenthèses vides ;
+    - titre tout en majuscules (« DAMASCUS HAIRMIST ») → mots de 4 lettres ou plus en minuscules (sigles gardés) ;
+    - marque répétée en tête (« Samsung Samsung Galaxy… »)."""
+    t = re.sub(r"[™®]", " ", title)
+    t = re.sub(r"\(\s*\)", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"\s+([,;])", r"\1", t)
+    t = re.sub(r"\s+\.(?=\s|$)", ".", t)
+    toks = t.split()
+    if (0 < len(toks) <= 3 and all(re.fullmatch(r"[a-z0-9-]+", w) for w in toks)
+            and any(re.search(r"\d", w) and re.search(r"[a-z]", w) for w in toks)):
+        return " ".join(w if w in _COLOURS else w.upper() for w in toks)
+    letters = [c for c in t if c.isalpha()]
+    if len(letters) >= 8 and all(c.isupper() for c in letters):
+        t = " ".join(w[0] + w[1:].lower() if len(w) >= 4 and w.isalpha() else
+                     (w[0] + w[1:].lower() if "-" in w and w.replace("-", "").isalpha() else w) for w in t.split())
+    if brand and len(brand) >= 2:
+        t = re.sub(rf"^({re.escape(brand)})\s+\1\b", r"\1", t, flags=re.I)
+    return t
+
+
+# Boutiques qui abîment leurs titres (26/11) : GamingKit (uk) coupe à 70 caractères et met des points à la place des
+# virgules (« Nintendo Joy-Con Blue. Red … Digital Ninten »), getgoods (de) coupe à 99. Détecté flux par flux, sans
+# liste : une longueur que beaucoup de titres atteignent exactement, que presque aucun ne dépasse, nettement plus
+# fréquente que les longueurs voisines = coupure (pas les gammes déclinées par couleur, de même longueur mais suivies
+# de titres plus longs) ; beaucoup de « mot. Mot » hors abréviations (« 1 St. », « Gen. ») = virgules remplacées.
+TRUNC_SHARE = 0.10          # part des titres à la longueur de coupure exacte
+TRUNC_LONGER = 0.05         # part au plus des titres plus longs que la coupure
+DOT_COMMA_SHARE = 0.10      # part des titres contenant « mot. Mot » en milieu de titre
+_DOT_COMMA = re.compile(r"(?<=[A-Za-z0-9)\]])\. (?=[A-Za-z0-9(])")
+_ABBREV = re.compile(r"(?:^|[\s(])(?:[A-Za-z]|Gen|No|Nr|Nos|ca|inkl|St|Dr|Mr|Mrs|Ms|Vol|Bd|Art|Ref|Réf|Mod|vs|Co|Inc|Ltd|Jr|Sr|approx)$", re.I)
+
+
+def feed_title_fixer(names: list[str]):
+    """Fonction de correction des titres d'un flux : (titre) → (titre corrigé, coupé ?)."""
+    n = len(names)
+    if n < 30:
+        return lambda t: (t, False)
+    lens = defaultdict(int)
+    for t in names:
+        lens[len(t)] += 1
+    cut = None
+    for size, c in lens.items():
+        neigh = sum(lens.get(size - i, 0) for i in range(2, 7)) / 5
+        if (40 <= size <= 160 and c >= max(8, TRUNC_SHARE * n) and c >= 3 * max(neigh, 1)
+                and sum(v for k, v in lens.items() if k > size) <= TRUNC_LONGER * n):
+            cut = size
+    # Mots entiers connus de la boutique (tous les titres, sauf le dernier mot des titres à la longueur de coupure) :
+    # un dernier mot connu (« Gold », « Profile ») est gardé, un mot inconnu (« Ninten », « LC-Displa ») est coupé.
+    words = set()
+    for t in names:
+        toks = t.split()
+        words.update(w.strip(",;:()|/").lower() for w in (toks[:-1] if cut is not None and len(t) == cut else toks))
+    dots = sum(1 for t in names if any(not _ABBREV.search(t[:m.start()]) for m in _DOT_COMMA.finditer(t))) >= DOT_COMMA_SHARE * n
+
+    def fix(t: str) -> tuple[str, bool]:
+        truncated = cut is not None and len(t) == cut
+        if cut is not None and len(t) == cut - 1:          # coupé juste après un mot : séparateur final seulement
+            t = t.rstrip(" -–—,;:/|+&(")
+        if dots:
+            t = _DOT_COMMA.sub(lambda m: ". " if _ABBREV.search(t[:m.start()]) else ", ", t)
+        if truncated and " " in t and t.rsplit(" ", 1)[1].strip(",;:()|/").lower() not in words:
+            t = t.rsplit(" ", 1)[0].rstrip(" -–—,;:/|+&(.")
+            if t.count("(") > t.count(")"):                 # parenthèse ouverte coupée : on la retire
+                t = t[:t.rfind("(")].rstrip(" -–—,;:/|+&")
+        return t.rstrip(" -–—,;:/|+&(") if truncated else t, truncated
+    return fix
 
 
 def build_product(key: str, offers: list[dict], today: str, market: str = "fr") -> dict | None:
@@ -635,7 +698,9 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
     best = new[0]
     # Titre : le plus complet des offres neuves (à égalité, celui de la moins chère)
     # Offres d'une boutique d'un autre pays (A, « ext ») : leur titre n'est pris qu'à défaut (autre langue).
-    title = tidy_title(max(new, key=lambda o: (not o.get("ext"), title_score(o["t"], o["b"]), -o["p"]))["t"] or best["t"] or "")
+    # Titre coupé par la boutique (feed_title_fixer) : pris seulement à défaut d'un titre entier.
+    pick = max(new, key=lambda o: (not o.get("ext"), not o.get("tc"), title_score(o["t"], o["b"]), -o["p"]))
+    title = tidy_title(pick["t"] or best["t"] or "", pick["b"] or best["b"])
     if refurb_only and not _REFURB_WORD.search(title):
         title = f"{title} ({REFURB_LABEL.get(market, REFURB_LABEL['uk'])})"
     fresh = best["f"] is None or best["f"] >= (datetime.fromisoformat(today) - timedelta(days=STALE_DAYS)).date().isoformat()
@@ -960,8 +1025,10 @@ def main():
                 touched |= {(m, k) for k in t}
             if t or not prev or args.bootstrap:
                 pending_states.append((state_key, state))
+            fix_title = feed_title_fixer([o["name"] for o in incoming.values()])
             for aw, o in incoming.items():
                 st = state[aw]
+                name, cut = fix_title(o["name"])
                 url = deep_link(o["merchant_url"], active.get(feed.awin_mid, [])) if active else o["merchant_url"]
                 if url != o["merchant_url"]:
                     link_fixes[feed.merchant_name or feed.merchant_key] += 1
@@ -971,7 +1038,7 @@ def main():
                     offers_by_key[(m, o["ean"])].append({
                         "m": feed.merchant_key, "n": feed.merchant_name or feed.merchant_key, "a": feed.awin_mid,
                         "p": st["p"], "o": st["o"], "s": st["s"], "c": st["c"], "h": st["h"], "x": None,
-                        "u": url, "f": feed.last_imported, "t": o["name"], "b": o["brand"],
+                        "u": url, "f": feed.last_imported, "t": name, "b": o["brand"], **({"tc": True} if cut else {}),
                         "i": o["image_url"], "cat": o["merchant_category"], "d": o["description"],
                         **({"ext": True} if m != feed.market else {}),
                     })
