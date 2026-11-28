@@ -576,6 +576,80 @@ def select_catalog(products: dict, owner: dict, existing, budget: int = CATALOG_
     return kept, extra
 
 
+# Données de la page embarquées dans la fiche R2 (28/11) : ligne d'index (« r »), 8 produits similaires (« s ») et même
+# produit sur les autres marchés (« a »). Le Worker sert alors une fiche sans appeler Supabase (0,3-1,1 s par appel ; le
+# rapport d'exploration de Google montrait 1 à 1,9 s de réponse et une exploration divisée par 50).
+PAGE_FIELDS = ("title", "brand", "category", "image_url", "offers_count", "merchants_count", "min_price", "max_price", "old_price",
+               "best_merchant", "prev_price", "price_changed_at", "drop_pct", "lowest_since")
+CARD_FIELDS = ("title", "brand", "image_url", "offers_count", "merchants_count", "min_price", "max_price", "old_price", "best_merchant")
+SIMILAR_N = 8
+
+
+def page_row(r: dict, fields=PAGE_FIELDS) -> dict:
+    """Champs de la ligne d'index pour la page, avec les colonnes calculées par la base (écart, remise)."""
+    out = {f: r.get(f) for f in fields}
+    lo, hi, old = r.get("min_price"), r.get("max_price"), r.get("old_price")
+    out["price_gap"] = round(hi - lo, 2) if lo is not None and hi is not None else None
+    out["discount_pct"] = round(100 * (1 - lo / old)) if old and lo and old > lo > 0 else None
+    return out
+
+
+def ring(items: list[tuple], mix: int, n: int, skip: set) -> list:
+    """n éléments après `mix` dans la liste triée par rang (mix, clé), en revenant au début : même ordre que la fonction SQL
+    product_page (rang supérieur d'abord, puis depuis le début)."""
+    import bisect
+    if not items:
+        return []
+    out, start = [], bisect.bisect_right(items, (mix, "\uffff"))
+    for i in range(len(items)):
+        k = items[(start + i) % len(items)][1]
+        if k not in skip:
+            out.append(k)
+            if len(out) == n:
+                break
+    return out
+
+
+def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dict, run_start: str) -> None:
+    """Ajoute à chaque fiche (prod["doc"]) les données de sa page : r, s, a (voir PAGE_FIELDS)."""
+    eff = {}                                                   # (marché, clé) → (rayon, sous-rayon) de la base si connus
+    for m, prods in products.items():
+        for k in prods:
+            e = existing.get((m, k)) or {}
+            eff[(m, k)] = (e.get("rayon") or rayon_of.get((m, k)), e.get("sous"))
+    markets_of = defaultdict(list)
+    for m, prods in products.items():
+        for k in prods:
+            markets_of[k].append(m)
+    for m, prods in products.items():
+        by_rayon, by_sous = defaultdict(list), defaultdict(list)
+        for k, p in prods.items():
+            r = p["row"]
+            if (r.get("merchants_count") or 0) >= 2 and r.get("image_url") and r.get("offers_count") and r.get(RANK_COL) is not None:
+                ray, sous = eff[(m, k)]
+                by_rayon[ray].append((r[RANK_COL], k))
+                if sous:
+                    by_sous[(ray, sous)].append((r[RANK_COL], k))
+        for lst in (*by_rayon.values(), *by_sous.values()):
+            lst.sort()
+        for k, p in prods.items():
+            r = p["row"]
+            ray, sous = eff[(m, k)]
+            similar = []
+            if ray and ray != "autres" and r.get(RANK_COL) is not None:
+                if sous:
+                    similar = ring(by_sous.get((ray, sous), []), r[RANK_COL], SIMILAR_N, {k})
+                if len(similar) < SIMILAR_N:
+                    similar += ring(by_rayon.get(ray, []), r[RANK_COL], SIMILAR_N - len(similar), {k, *similar})
+            p["doc"]["r"] = {**page_row(r), "slug": slug_of.get((m, k)) or slugify_title(r.get("title") or ""), "rayon": ray,
+                             "sous_rayon": sous, "updated_at": run_start, "mix": r.get(RANK_COL)}
+            p["doc"]["s"] = [{**page_row(prods[x]["row"], CARD_FIELDS), "ean": x, "slug": slug_of.get((m, x)) or slugify_title(prods[x]["row"].get("title") or ""),
+                              "rayon": ray} for x in similar]
+            p["doc"]["a"] = [{"market": m2, "ean": k, "slug": slug_of.get((m2, k)) or slugify_title(products[m2][k]["row"].get("title") or ""),
+                              "merchants_count": products[m2][k]["row"].get("merchants_count") or 0}
+                             for m2 in markets_of[k] if m2 != m] if re.fullmatch(r"\d{14}", k) else []
+
+
 OUTLIER_RATIO = 3
 GUARD_DAYS = 3                   # flux effondré : offres de la veille gardées au plus 3 jours, puis réduction acceptée
 DROP_MIN_PCT, DROP_MAX_PCT = 5, 70    # baisse constatée affichée : au-delà de 70 %, erreur de flux probable
@@ -1186,6 +1260,9 @@ def main():
         print(f"[dry-run] prix ayant changé : {sum(1 for r in rows_all if r['price_changed_at'])} ; baisses constatées : "
               f"{sum(1 for r in rows_all if r['drop_pct'])} ; au plus bas relevé : {sum(1 for r in rows_all if r['lowest_since'])}")
         return
+    slug_of = {mk: v["slug"] for mk, v in existing.items()}
+    slug_of.update({(r["market"], r["ean"]): r["slug"] for r in rows})
+    embed_page_data(products, existing, slug_of, rayon_of, run_start)
     shard_members = defaultdict(lambda: defaultdict(dict))
     for market, prods in products.items():
         for key, prod in prods.items():
