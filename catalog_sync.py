@@ -650,6 +650,123 @@ def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dic
                              for m2 in markets_of[k] if m2 != m] if re.fullmatch(r"\d{14}", k) else []
 
 
+# ── Pages éditoriales (28/11) : guides d'achat, marques, prix les plus bas ─────────────────────────────────────────
+# Calculées chaque nuit à partir des prix du relevé et écrites dans R2 (pages/…), servies par le Worker
+# (worker/src/editorial.ts) sans appel à la base. Réponses chiffrées aux questions posées aux IA et à Google
+# (« meilleure TV OLED à moins de 1 000 € », « prix Samsung »).
+GUIDE_MIN = 12                     # produits avec photo dans le sous-rayon pour un guide
+GUIDE_ITEMS = 10
+BAND_MIN = 8                       # produits sous le seuil pour un guide « à moins de … »
+BAND_LADDER = (10, 15, 20, 25, 30, 40, 50, 60, 75, 100, 150, 200, 250, 300, 400, 500, 600, 700, 800, 1000, 1200, 1500,
+               2000, 2500, 3000, 4000, 5000)
+BRAND_MIN, BRAND_MAX, BRAND_ITEMS = 6, 300, 24
+LOWS_ITEMS = 60
+ITEM_FIELDS = ("title", "brand", "image_url", "min_price", "max_price", "old_price", "merchants_count", "best_merchant",
+               "drop_pct", "prev_price", "price_changed_at", "lowest_since")
+
+
+def price_bands(prices: list[float]) -> list[int]:
+    """Seuils « à moins de … » d'un sous-rayon : valeurs rondes proches des 35e et 70e centiles, chacune avec au moins
+    BAND_MIN produits en dessous et sous le prix le plus haut."""
+    ps = sorted(prices)
+    out = []
+    for q in (0.35, 0.7):
+        target = ps[min(len(ps) - 1, int(q * len(ps)))]
+        t = next((v for v in BAND_LADDER if v >= target), None)
+        if t and t < ps[-1] and sum(1 for x in ps if x <= t) >= BAND_MIN and t not in out:
+            out.append(t)
+    return out
+
+
+def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dict, today: str) -> tuple[dict, dict]:
+    """R2 (clé → contenu) des guides, marques et prix les plus bas ; et adresses à ajouter au plan du site, par marché.
+    Marque aussi les fiches (doc r.guide, r.brand_slug) pour leurs liens vers ces pages."""
+    since = (datetime.fromisoformat(today) - timedelta(days=7)).date().isoformat()
+    files, urls = {}, defaultdict(list)
+    for m, prods in products.items():
+        def item(k):
+            r = prods[k]["row"]
+            return {**{f: r.get(f) for f in ITEM_FIELDS}, "ean": k, "slug": slug_of.get((m, k)) or slugify_title(r.get("title") or "")}
+        ok = {k: p for k, p in prods.items() if p["row"].get("image_url") and p["row"].get("offers_count") and (p["row"].get("min_price") or 0) > 0}
+        mix = lambda k: ok[k]["row"].get(RANK_COL) if ok[k]["row"].get(RANK_COL) is not None else 2 ** 28
+        groups, brands = defaultdict(list), defaultdict(list)
+        for k, p in ok.items():
+            e = existing.get((m, k)) or {}
+            ray, sous = e.get("rayon") or rayon_of.get((m, k)), e.get("sous")
+            if ray and ray != "autres" and sous:
+                groups[(ray, sous)].append(k)
+            if (b := brand_key(p["row"].get("brand"))) and len(b) >= 2:
+                brands[b].append(k)
+
+        def summary(keys):
+            rows = [ok[k]["row"] for k in keys]
+            prices = sorted(r["min_price"] for r in rows)
+            gaps = [k for k in keys if (ok[k]["row"].get("merchants_count") or 0) >= 2 and ok[k]["row"].get("max_price")]
+            drops = [k for k in keys if ok[k]["row"].get("drop_pct") and (ok[k]["row"].get("price_changed_at") or "") >= since]
+            return {"n": len(keys), "merchants": len({r.get("best_merchant") for r in rows if r.get("best_merchant")}),
+                    "median": prices[len(prices) // 2], "min": item(min(keys, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))),
+                    "gap": item(max(gaps, key=lambda k: ok[k]["row"]["max_price"] - ok[k]["row"]["min_price"])) if gaps else None,
+                    "drop": item(max(drops, key=lambda k: ok[k]["row"]["drop_pct"])) if drops else None,
+                    "lowest": sum(1 for r in rows if r.get("lowest_since"))}
+
+        index, by_rayon = defaultdict(dict), defaultdict(dict)
+        for (ray, sous), keys in groups.items():
+            if len(keys) < GUIDE_MIN:
+                continue
+            keys.sort(key=mix)
+            bands = price_bands([ok[k]["row"]["min_price"] for k in keys])
+            g = {**summary(keys), "items": [item(k) for k in keys[:GUIDE_ITEMS]], "bands": {}}
+            for t in bands:
+                under = [k for k in keys if ok[k]["row"]["min_price"] <= t]
+                g["bands"][str(t)] = {**summary(under), "items": [item(k) for k in under[:GUIDE_ITEMS]]}
+            by_rayon[ray][sous] = g
+            index[ray][sous] = {"n": len(keys), "median": g["median"], "bands": bands}
+            for k in keys:
+                prods[k]["doc"].setdefault("r", {})["guide"] = True
+        for ray, sous_map in by_rayon.items():
+            files[f"pages/guides/{m}/{ray}.json"] = {"date": today, "sous": sous_map}
+        files[f"pages/guides/{m}/index.json"] = {"date": today, "rayons": index}
+
+        top_brands = sorted(((b, ks) for b, ks in brands.items() if len(ks) >= BRAND_MIN), key=lambda x: -len(x[1]))[:BRAND_MAX]
+        bindex, buckets = {}, defaultdict(dict)
+        for b, keys in top_brands:
+            names = defaultdict(int)
+            for k in keys:
+                names[ok[k]["row"]["brand"].strip()] += 1
+            name = max(names, key=lambda x: (names[x], x != x.upper(), x))
+            slug = tp.slugify(name)
+            if not slug or slug in bindex:
+                continue
+            keys.sort(key=mix)
+            rayons = defaultdict(int)
+            for k in keys:
+                e = existing.get((m, k)) or {}
+                rayons[e.get("rayon") or rayon_of.get((m, k)) or "autres"] += 1
+            bindex[slug] = {"name": name, "n": len(keys)}
+            buckets[hashlib.sha1(slug.encode()).hexdigest()[0]][slug] = {
+                "name": name, **summary(keys), "items": [item(k) for k in keys[:BRAND_ITEMS]],
+                "rayons": sorted(((r, c) for r, c in rayons.items() if r != "autres"), key=lambda x: -x[1])[:6]}
+            for k in keys:
+                prods[k]["doc"].setdefault("r", {})["brand_slug"] = slug
+        for h, data in buckets.items():
+            files[f"pages/brands/{m}/{h}.json"] = {"date": today, "brands": data}
+        files[f"pages/brands/{m}/index.json"] = {"date": today, "brands": bindex}
+
+        lows = [k for k in ok if ok[k]["row"].get("lowest_since") and ok[k]["row"].get("drop_pct")]
+        lows.sort(key=lambda k: (-(ok[k]["row"]["drop_pct"] or 0), mix(k)))
+        files[f"pages/lows/{m}.json"] = {"date": today, "n": len(lows), "items": [item(k) for k in lows[:LOWS_ITEMS]]}
+
+        for view in [v for v in SITEMAP_VIEWS if v == m]:          # vues indexables : code du marché (« en » exclu)
+            base = f"{SITE}/{view}"
+            urls[view] += [f"{base}/guides", f"{base}/marques", f"{base}/prix-les-plus-bas"]
+            for ray, sm in index.items():
+                for sous, gi in sm.items():
+                    urls[view].append(f"{base}/guide/{ray}/{sous}")
+                    urls[view] += [f"{base}/guide/{ray}/{sous}/moins-de-{t}" for t in gi["bands"]]
+            urls[view] += [f"{base}/marque/{slug}" for slug in bindex]
+    return files, urls
+
+
 OUTLIER_RATIO = 3
 GUARD_DAYS = 3                   # flux effondré : offres de la veille gardées au plus 3 jours, puis réduction acceptée
 DROP_MIN_PCT, DROP_MAX_PCT = 5, 70    # baisse constatée affichée : au-delà de 70 %, erreur de flux probable
@@ -918,7 +1035,7 @@ def _xml(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def write_sitemaps() -> dict[str, int]:
+def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
     """Sitemap écrit dans R2 en fin de relevé et servi par le Worker (/sitemap.xml = index, /sitemaps/{vue}.xml).
     Généré à la demande par Netlify, il dépassait le délai de 30 s (504 le 21/11) dès que la copie en cache
     expirait, et chaque essai coûtait des crédits. Mêmes pages que src/app/sitemap.ts (repli si R2 est vide) :
@@ -926,6 +1043,18 @@ def write_sitemaps() -> dict[str, int]:
     comparant au moins deux enseignes (moins de 50 000 adresses par fichier)."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     counts = {}
+    if extra is None:                  # --sitemaps-only : pages éditoriales d'après les index écrits dans R2
+        extra = defaultdict(list)
+        for view in SITEMAP_VIEWS:
+            base = f"{SITE}/{view}"
+            gi = (r2_get_json(f"pages/guides/{view}/index.json") or {}).get("rayons", {})
+            bi = (r2_get_json(f"pages/brands/{view}/index.json") or {}).get("brands", {})
+            if gi or bi:
+                extra[view] += [f"{base}/guides", f"{base}/marques", f"{base}/prix-les-plus-bas"]
+            for ray, sm in gi.items():
+                for sous, g in sm.items():
+                    extra[view] += [f"{base}/guide/{ray}/{sous}"] + [f"{base}/guide/{ray}/{sous}/moins-de-{t}" for t in g.get("bands", [])]
+            extra[view] += [f"{base}/marque/{b}" for b in bi]
     for view in SITEMAP_VIEWS:
         base = f"{SITE}/{view}"
         urls = [(base, now, "1.0"), (f"{base}/bons-plans", now, "0.9"), (f"{base}/prix", now, "0.6"),
@@ -933,6 +1062,7 @@ def write_sitemaps() -> dict[str, int]:
                 (f"{base}/bons-plans-etranger", now, "0.5")]                      # pages du Worker (22/11)
         if now < "2026-12-02":
             urls.append((f"{base}/black-friday", now, "0.9"))
+        urls += [(u, now, "0.8") for u in (extra or {}).get(view, [])]          # guides, marques, prix les plus bas (28/11)
         for r in tp._sb("POST", "rpc/rayon_counts", {"p_market": view}) or []:
             if (r.get("compared") or 0) > 0 and r["slug"] != "autres":
                 urls.append((f"{base}/rayon/{r['slug']}", now, "0.8"))
@@ -1263,6 +1393,7 @@ def main():
     slug_of = {mk: v["slug"] for mk, v in existing.items()}
     slug_of.update({(r["market"], r["ean"]): r["slug"] for r in rows})
     embed_page_data(products, existing, slug_of, rayon_of, run_start)
+    editorial, extra_urls = editorial_pages(products, existing, slug_of, rayon_of, today)
     shard_members = defaultdict(lambda: defaultdict(dict))
     for market, prods in products.items():
         for key, prod in prods.items():
@@ -1274,6 +1405,9 @@ def main():
     with ThreadPoolExecutor(max_workers=16) as pool:          # envois en parallèle (milliers de fragments)
         list(pool.map(lambda j: r2_put_json(*j), jobs))
     print(f"R2 : {len(jobs)} fragments écrits")
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(lambda kv: r2_put_json(*kv), editorial.items()))
+    print(f"Pages éditoriales (R2) : {len(editorial)} fichiers ; adresses : { {v: len(u) for v, u in extra_urls.items()} }")
 
     gone = [(m, k) for (m, k), prev in existing.items() if prev["offers_count"] > 0 and k not in products.get(m, {})]
     new = [r for r in rows if (r["market"], r["ean"]) not in existing]
@@ -1326,7 +1460,7 @@ def main():
         print(f"  ⚠ bons plans de l'étranger non écrits : {str(e)[:150]}")
     tp.notify_indexnow(run_start)
     try:   # sitemap servi par le Worker (après l'index : il reprend les fiches du jour)
-        print(f"Sitemap (R2) : {write_sitemaps()}")
+        print(f"Sitemap (R2) : {write_sitemaps(extra_urls)}")
     except Exception as e:  # noqa: BLE001 — le sitemap de la veille reste en place
         print(f"  ⚠ sitemap non écrit : {str(e)[:150]}")
     sys.exit(0 if ok else 1)
