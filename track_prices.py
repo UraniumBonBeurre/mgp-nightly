@@ -364,11 +364,18 @@ def build_perimeter() -> list[Feed]:
     feeds = [Feed(**{**f.__dict__, "last_imported": (by_fid.get(f.feed_id, {}).get("Last Imported") or "")[:10] or None})
              for f in PERIMETER]
     partners = []
+    # Flux « test » écarté seulement si la boutique en a un autre (28/11 : Geepas et Body Body n'ont qu'un flux, nommé
+    # « AwinTest » / « Awin Feed Test », qui est leur vrai catalogue).
+    real = {x["Advertiser ID"] for x in rows if (x.get("Membership Status") or "").lower() == "active"
+            and not SKIP_FEED_NAME.search(x.get("Feed Name") or "")}
     for x in rows:
         if (x.get("Membership Status") or "").lower() != "active":
             continue
         adv, fid = int(x["Advertiser ID"]), int(x["Feed ID"])
-        if adv in CORE_ADVERTISERS or adv in SKIP_ADVERTISERS or SKIP_FEED_NAME.search(x.get("Feed Name") or ""):
+        name_skip = SKIP_FEED_NAME.search(x.get("Feed Name") or "")
+        if name_skip and not (name_skip.group(0).lower() == "test" and x["Advertiser ID"] not in real):
+            continue
+        if adv in CORE_ADVERTISERS or adv in SKIP_ADVERTISERS:
             continue
         if adv in ONLY_FEEDS and fid not in ONLY_FEEDS[adv]:
             continue
