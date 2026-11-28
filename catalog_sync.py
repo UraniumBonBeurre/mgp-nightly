@@ -450,7 +450,9 @@ def product_value(row: dict, pct: float | None, rayon: str | None, eur: float = 
     price = min((row.get("min_price") or 0) * eur, DISPLAY_PRICE_CAP if display else VALUE_PRICE_CAP)
     r = rayon or "autres"
     w_rayon = d.get("rayon", {}).get(market, {}).get(r, RAYON_DEMAND.get(r, 0.5))
-    w = w_rayon * d.get("market", {}).get(market, MARKET_WEIGHT.get(market, 0.7)) \
+    # Poids du marché : mesuré, mais jamais sous le poids de départ (29/11 : la demande venant surtout de France, les
+    # marchés étrangers perdaient des produits, donc des visites, donc du poids — effet qui s'entretenait)
+    w = w_rayon * max(d.get("market", {}).get(market, 0.0), MARKET_WEIGHT.get(market, 0.7)) \
         * d.get("sous", {}).get(market, {}).get(f"{r}/{sous}", 1.0) \
         * d.get("brand", {}).get(market, {}).get(brand_key(row.get("brand")), 1.0) \
         * d.get("merchant", {}).get(str(mid), 1.0)
