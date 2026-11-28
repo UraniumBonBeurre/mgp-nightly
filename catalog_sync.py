@@ -475,7 +475,8 @@ def rank_mix(value: float, market: str, key: str) -> int:
 
 def select_catalog(products: dict, owner: dict, existing, budget: int = CATALOG_MAX,
                    comparable_max: int = COMPARABLE_MAX, shop_max: int = SHOP_MAX,
-                   value: dict | None = None, floor: int = SHOP_FLOOR, rayon_of: dict | None = None) -> tuple[set, int]:
+                   value: dict | None = None, floor: int = SHOP_FLOOR, rayon_of: dict | None = None,
+                   pinned=()) -> tuple[set, int]:
     """Produits gardés dans le catalogue : (marché, clé), et le nombre de produits seuls gardés au-delà du plancher.
 
     products : marché → clé → produit (build_product) ; owner : (marché, clé) → boutique affichée (la moins
@@ -487,7 +488,9 @@ def select_catalog(products: dict, owner: dict, existing, budget: int = CATALOG_
     1. Comparables (≥ 2 boutiques), les plus comparés d'abord, jusqu'à comparable_max.
     2. Produits d'une seule boutique : les `floor` meilleurs de chaque boutique (variété), puis le plancher de chaque
        rayon (rayon_of, RAYON_FLOOR_*), puis le reste du budget aux plus rentables toutes boutiques confondues (value : product_value, × EXISTING_BONUS s'il est déjà dans
-       l'index). Sans value (tests) : prix, ÷ 5 sans photo."""
+       l'index). Sans value (tests) : prix, ÷ 5 sans photo.
+    pinned : (marché, clé) gardés d'office s'ils sont encore vendus (fiches vues, montrées par Google, lues par une IA :
+       scripts/demand.py, 28/11) ; la chute de l'exploration de Google du 25/11 suivait des milliers de fiches retirées."""
     def worth(mk):
         r = products[mk[0]][mk[1]]["row"]
         v = value[mk] if value is not None and mk in value else (r.get("min_price") or 0) / (1 if r.get("image_url") else 5)
@@ -521,15 +524,22 @@ def select_catalog(products: dict, owner: dict, existing, budget: int = CATALOG_
         groups[(m, shop)].append((m, k))
     comparables.sort(key=order)
     kept, per_shop = set(), defaultdict(int)
+    for mk in pinned:
+        if mk[0] in products and mk[1] in products[mk[0]] and mk not in kept:
+            kept.add(mk)
+            per_shop[(mk[0], owner.get(mk))] += 1
     for m, k in comparables:
         if len(kept) >= comparable_max:
             break
+        if (m, k) in kept:
+            continue
         shop = (m, owner.get((m, k)))
         if per_shop[shop] < shop_max:
             kept.add((m, k))
             per_shop[shop] += 1
     rest = []
     for s, g in groups.items():
+        g = [mk for mk in g if mk not in kept]
         g.sort(key=rank)
         n = min(floor, len(g), max(0, shop_max - per_shop[s]), max(0, budget - len(kept)))
         kept.update(g[:n])
@@ -1111,7 +1121,9 @@ def main():
             div_keys[(m, k)] = (rayon, brand_key(r.get("brand")), " ".join(variant_key(r.get("title")).split()[:6]), prev.get("sous") if prev else None,
                                 r.get("best_merchant"))
     rank_value = diversify(adjust_display(rank_value, products, div_keys), div_keys)
-    kept, extra = select_catalog(products, owner, existing, value=value, rayon_of=rayon_of)
+    pinned = {(m, k) for m, keys in (demand.get("pinned") or {}).items() for k in keys}
+    kept, extra = select_catalog(products, owner, existing, value=value, rayon_of=rayon_of, pinned=pinned)
+    print(f"Fiches gardées d'office (vues, Google, IA, clics) : {len(pinned & kept)} sur {len(pinned)}")
     dropped = [(m, k) for m, prods in products.items() for k in prods if (m, k) not in kept]
     n_old = sum(1 for mk in dropped if mk in existing)
     dropped = spare_removals(dropped, existing, products, args.new_max)

@@ -304,6 +304,9 @@ def main():
     out["window_days"], out["half_life_days"] = WINDOW_DAYS, HALF_LIFE_DAYS
     out["queries"] = [[k, round(v, 1)] for k, v in sorted(top_queries.items(), key=lambda x: -x[1])[:40]]
     out["events"] = len(events)
+    # Fiches à garder au catalogue (28/11) : vues par un visiteur, lues par une IA, montrées par Google ou cliquées sur
+    # la fenêtre. Retirées, elles renvoyaient une 404 aux moteurs qui commençaient à les montrer (catalog_sync.select_catalog).
+    out["pinned"] = {m: sorted(keys) for m, keys in wanted.items()}
     summary = {m: sorted(((r, w) for r, w in d.items()), key=lambda x: -x[1])[:6] for m, d in out["rayon"].items()}
     print(f"Demande : {len(events)} signaux ; marchés {out['market']} ; rayons en tête {json.dumps(summary, ensure_ascii=False)[:600]}")
     print(f"Marques : { {m: len(d) for m, d in out['brand'].items()} } ; marchands ajustés : {len(out['merchant'])}")
