@@ -80,6 +80,17 @@ def sync_transactions(today: date) -> int:
                 "click_event_id": click_event_id(ref),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
+    # Awin n'envoie pas toujours le nom du marchand avec la transaction (vente Fnac du 30/11) : repris des clics Awin
+    ids = sorted({r["advertiser_id"] for r in rows if not r["advertiser_name"] and r["advertiser_id"]})
+    if ids:
+        req = urllib.request.Request(
+            f"{SUPABASE_URL}/rest/v1/awin_clicks_daily?select=advertiser_id,advertiser_name"
+            f"&advertiser_id=in.({','.join(map(str, ids))})&advertiser_name=not.is.null&order=day.desc&limit=200",
+            headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            names = {n["advertiser_id"]: n["advertiser_name"] for n in json.loads(r.read() or b"[]")}
+        for row in rows:
+            row["advertiser_name"] = row["advertiser_name"] or names.get(row["advertiser_id"])
     upsert("conversions", rows, "transaction_id")
     return len(rows)
 
