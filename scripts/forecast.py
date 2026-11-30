@@ -517,6 +517,8 @@ def main():
         "generated_at": datetime.now(timezone.utc).isoformat(), "sims": args.sims, "horizon": HORIZON,
         "history": [{**r, "revenue": round(actual.get(r["day"], 0.0), 2)} for r in complete[-30:]],
         "days": res["days"], "first_sale_median": res["first_sale_median"],
+        # ventes déjà faites (hors refusées), depuis le début : la vente simulée est la suivante (tableau de bord : « 2e vente »)
+        "sales_done": len(sb("GET", "conversions?select=transaction_id&status=neq.declined&limit=100000") or []),
         "assumptions": {
             "sessions_now": round(s0, 1), "sessions_avg3": round(avg3, 1), "sessions_today": today_sessions, "day_elapsed": round(elapsed, 2), "growth_per_day": round(growth, 3), "growth_se": round(growth_se, 3),
             "growth_visits": round(g_visits[0], 3), "growth_google": round(g_google[0], 3),
