@@ -512,8 +512,18 @@ def main():
     for c in conv:
         if c.get("status") != "declined":
             actual[c["transaction_date"][:10]] += float(c.get("commission") or 0)
+    # Commissions déjà gagnées aujourd'hui (30/11) : la simulation ne couvre que les heures restantes, les ventes réelles
+    # du jour s'ajoutent à tous les scénarios (cumuls) et à la journée en cours, au lieu de partir de 0 €.
+    realized = round(actual.get(today.isoformat(), 0.0), 2)
+    if realized:
+        res["days"][0]["revenue"] = round(res["days"][0]["revenue"] + realized, 2)
+        for d in res["days"]:
+            for k in ("cum", "cum_p10", "cum_p25", "cum_p50", "cum_p75", "cum_p90"):
+                if k in d:
+                    d[k] = round(d[k] + realized, 2)
     names = {m: (kpis.get(m) or {}).get("name") for m in mix}
     out = {
+        "realized_today": realized,
         "generated_at": datetime.now(timezone.utc).isoformat(), "sims": args.sims, "horizon": HORIZON,
         "history": [{**r, "revenue": round(actual.get(r["day"], 0.0), 2)} for r in complete[-30:]],
         "days": res["days"], "first_sale_median": res["first_sale_median"],
@@ -543,7 +553,7 @@ def main():
           f"90 j : {d90['cum_p50']:.0f} € (P10 {d90['cum_p10']:.0f} – P90 {d90['cum_p90']:.0f}) ; "
           f"{len(res['days'])} j : {res['days'][-1]['cum_p50']:.0f} € ; par jour dans 6 mois : {res['days'][-1]['rate_p50']:.2f} € "
           f"(P10 {res['days'][-1]['rate_p10']:.2f} – P90 {res['days'][-1]['rate_p90']:.2f}) ; "
-          f"1re vente médiane : {res['first_sale_median']} ; {time.monotonic() - t0:.0f} s")
+          f"prochaine vente médiane : {res['first_sale_median']} ; {time.monotonic() - t0:.0f} s")
     if args.dry_run:
         return out
     sb("POST", "dashboard_cache?on_conflict=key", [{"key": "forecast", "value": out, "updated_at": out["generated_at"]}])
