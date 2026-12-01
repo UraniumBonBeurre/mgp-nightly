@@ -33,6 +33,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 from botocore.config import Config
 
+import rakuten
 import track_prices as tp
 from settings import AWIN_API_TOKEN, AWIN_PUBLISHER_ID, R2_ACCESS_KEY_ID, R2_ACCOUNT_ID, R2_BUCKET_NAME, R2_SECRET_ACCESS_KEY
 
@@ -1143,6 +1144,8 @@ def main():
     # Programme fermé, suspendu ou quitté : ses produits sortent tout de suite (un clic ne rapporterait rien).
     # Liste Awin illisible ce soir : aucun tri (mieux vaut garder un marchand que tout retirer).
     active = joined_programmes()
+    if active:          # annonceurs Rakuten acceptés (track_prices.rakuten_feeds) : actifs, domaines de leur fiche Rakuten
+        active.update(rakuten_programmes([f for f in feeds if rakuten.is_rakuten(f.awin_mid)], args.dry_run))
     link_fixes = defaultdict(int)
     if active:
         closed = sorted({f.merchant_name or f.merchant_key for f in feeds if f.awin_mid not in active})
@@ -1478,6 +1481,28 @@ def load_ships() -> dict[int, set]:
 
 
 ecb_rates = tp.ecb_rates          # cours BCE (track_prices : sans boto3, aussi utilisé par scripts/forecast.py)
+
+
+def rakuten_programmes(feeds: list, dry_run: bool) -> dict[int, list[str]]:
+    """Programmes Rakuten du relevé → domaines autorisés ; taux de base enregistré avec les commissions Awin
+    (merchant_commissions, groupe DEFAULT : valeur des produits, tableau de bord)."""
+    out = {}
+    for f in feeds:
+        mid = f.awin_mid - rakuten.RK_BASE
+        try:
+            p = next((x for x in rakuten.partners() if x["mid"] == mid), None)
+            out[f.awin_mid] = p["domains"] if p else []
+            pct = rakuten.base_commission(mid)
+        except Exception as e:  # noqa: BLE001
+            print(f"  (Rakuten {f.merchant_name} : {str(e)[:120]})")
+            out[f.awin_mid] = []
+            continue
+        if pct is not None and not dry_run:
+            tp._sb("DELETE", f"merchant_commissions?awin_mid=eq.{f.awin_mid}")
+            tp._sb("POST", "merchant_commissions", [{"awin_mid": f.awin_mid, "group_code": "DEFAULT", "group_name": "DEFAULT",
+                                                     "kind": "percentage", "pct": pct, "amount": None, "currency": None}])
+        print(f"  Rakuten {f.merchant_name} : commission de base {pct} %")
+    return out
 
 
 def joined_programmes() -> dict[int, list[str]]:

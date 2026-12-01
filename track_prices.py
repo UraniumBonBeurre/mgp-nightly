@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
 
+import rakuten
 from settings import AWIN_PRODUCTDATA_KEY, SUPABASE_KEY, SUPABASE_URL
 
 
@@ -319,6 +320,8 @@ def select_offers(offers: dict[str, dict], cap: int, prefer: frozenset | set,
 
 def feed_eans(feed: Feed) -> set[str]:
     """Codes EAN d'un flux (colonnes ean/GTIN seulement, rapide) : repère les produits vendus ailleurs."""
+    if rakuten.is_rakuten(feed.awin_mid):
+        return {e for r in rakuten.rows(feed.awin_mid - rakuten.RK_BASE) if (e := normalize_ean(r.get("ean")))}
     url = (f"https://productdata.awin.com/datafeed/download/apikey/{AWIN_PRODUCTDATA_KEY}/fid/{feed.feed_id}"
            f"/format/csv/language/{feed.language}/delimiter/%2C/compression/gzip/columns/ean,product_GTIN/")
     out = set()
@@ -337,12 +340,18 @@ def download_feed(feed: Feed, prefer: frozenset | set = frozenset(), keep: froze
         f"/adultcontent/1/columns/{quote(FEED_COLUMNS, safe='')}/"
     )
     offers: dict[str, dict] = {}
-    with urllib.request.urlopen(url, timeout=300) as resp:
-        reader = csv.DictReader(io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8", errors="replace"))
-        for row in reader:
+    if rakuten.is_rakuten(feed.awin_mid):           # annonceur Rakuten : lignes aux colonnes Awin (rakuten.py)
+        for row in rakuten.rows(feed.awin_mid - rakuten.RK_BASE):
             o = row_to_offer(row, feed)
             if o:
                 offers[o["aw_product_id"]] = o
+    else:
+        with urllib.request.urlopen(url, timeout=300) as resp:
+            reader = csv.DictReader(io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8", errors="replace"))
+            for row in reader:
+                o = row_to_offer(row, feed)
+                if o:
+                    offers[o["aw_product_id"]] = o
     if feed.cap:
         offers = select_offers(offers, feed.cap, prefer, keep)
     return offers
@@ -388,11 +397,29 @@ def build_perimeter() -> list[Feed]:
             synthetic_ok=True, last_imported=(x.get("Last Imported") or "")[:10] or None,
             products=int(x.get("No of products") or 0) if (x.get("No of products") or "").isdigit() else 0,
         ))
-    return feeds + partners
+    return feeds + partners + rakuten_feeds()
+
+
+def rakuten_feeds() -> list[Feed]:
+    """Annonceurs Rakuten acceptés publiant un catalogue (rakuten.py) ; API illisible : aucun ce soir."""
+    if not rakuten.configured():
+        return []
+    try:
+        found = rakuten.partners()
+    except Exception as e:  # noqa: BLE001
+        print(f"  (partenariats Rakuten illisibles : {str(e)[:120]})")
+        return []
+    today = datetime.now(timezone.utc).date().isoformat()
+    return [Feed(feed_id=rakuten.RK_BASE + p["mid"], merchant_key=f"{slugify(p['name'])}-rk", awin_mid=rakuten.RK_BASE + p["mid"],
+                 merchant_name=p["name"], language=p["lang"], synthetic_ok=True, last_imported=today) for p in found]
 
 
 def detect_currency(feed: Feed) -> str | None:
     """Devise d'un flux partenaire (lit les premières lignes) → fixe son marché."""
+    if rakuten.is_rakuten(feed.awin_mid):
+        seen = [(r.get("currency") or "").upper() for r in rakuten.rows(feed.awin_mid - rakuten.RK_BASE)[:50]]
+        seen = [c for c in seen if c]
+        return max(set(seen), key=seen.count) if seen else None
     url = (f"https://productdata.awin.com/datafeed/download/apikey/{AWIN_PRODUCTDATA_KEY}/fid/{feed.feed_id}"
            f"/format/csv/language/{feed.language}/delimiter/%2C/compression/gzip/columns/currency/")
     with urllib.request.urlopen(url, timeout=120) as resp:

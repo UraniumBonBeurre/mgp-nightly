@@ -1,0 +1,173 @@
+"""
+rakuten.py — Annonceurs Rakuten Advertising dans le relevé de nuit (01/12, premier annonceur : SharperImage.com)
+
+Chaque partenariat Rakuten actif dont l'annonceur publie un catalogue devient un flux comme ceux d'Awin :
+  - identifiants décalés de RK_BASE (feed_id = awin_mid = RK_BASE + mid Rakuten) : aucune collision avec Awin,
+    et le Worker reconnaît une offre Rakuten à son identifiant (worker/src/rakuten.ts, redirection /go/) ;
+  - produits lus par l'API Product Search (100 par page, 5 000 résultats au plus par requête : au-delà, seconde
+    lecture en ordre inverse), convertis en lignes aux noms de colonnes Awin (track_prices.row_to_offer) ;
+  - clé boutique suffixée « -rk » (une marque présente sur les deux réseaux reste deux boutiques distinctes).
+Accès : RAKUTEN_CLIENT_ID, RAKUTEN_CLIENT_SECRET, RAKUTEN_SID (.env.local, secrets GitHub). Bibliothèque standard.
+Ventes : relevées toutes les 15 minutes par le Worker (worker/src/rakuten.ts).
+"""
+
+import base64
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+RK_BASE = 1_000_000_000
+API = "https://api.linksynergy.com"
+PAGE = 100
+MAX_RESULTS = 5000
+# Réseaux Rakuten → langue demandée (marché fixé ensuite par la devise, track_prices.partner_market)
+NETWORK_LANG = {1: "en", 3: "en", 5: "fr", 7: "fr", 9: "de", 41: "en"}
+
+_lock = threading.Lock()
+_token: tuple[str, float] | None = None
+_rows: dict[int, list[dict]] = {}
+_partners: list[dict] | None = None
+
+
+def configured() -> bool:
+    return all(os.environ.get(k) for k in ("RAKUTEN_CLIENT_ID", "RAKUTEN_CLIENT_SECRET", "RAKUTEN_SID"))
+
+
+def is_rakuten(awin_mid: int | None) -> bool:
+    return (awin_mid or 0) >= RK_BASE
+
+
+def _access_token() -> str:
+    global _token
+    with _lock:
+        if _token and _token[1] > time.time() + 60:
+            return _token[0]
+        basic = base64.b64encode(f"{os.environ['RAKUTEN_CLIENT_ID']}:{os.environ['RAKUTEN_CLIENT_SECRET']}".encode()).decode()
+        req = urllib.request.Request(f"{API}/token", data=urllib.parse.urlencode({"scope": os.environ["RAKUTEN_SID"]}).encode(),
+                                     headers={"Authorization": f"Bearer {basic}", "Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            d = json.loads(r.read())
+        _token = (d["access_token"], time.time() + int(d.get("expires_in") or 3600))
+        return _token[0]
+
+
+def _get(path: str, tries: int = 4) -> str:
+    for i in range(tries):
+        req = urllib.request.Request(API + path, headers={"Authorization": f"Bearer {_access_token()}", "Accept": "*/*"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 429 and i < tries - 1:          # limite d'appels par minute : on patiente
+                time.sleep(20 * (i + 1))
+                continue
+            raise
+    raise RuntimeError("Rakuten : trop d'essais")
+
+
+def domains_of(url: str | None) -> list[str]:
+    """Domaines autorisés d'un annonceur (URL de sa fiche Rakuten) : « x.com » et ses sous-domaines."""
+    host = (urllib.parse.urlsplit(url or "").hostname or "").lower().removeprefix("www.")
+    return [host, f"*.{host}"] if host else []
+
+
+def partners() -> list[dict]:
+    """Partenariats actifs dont l'annonceur publie un catalogue : {mid, name, lang, domains} (lus une fois par relevé)."""
+    global _partners
+    if _partners is None:
+        _partners = _read_partners()
+    return _partners
+
+
+def _read_partners() -> list[dict]:
+    out, page = [], 1
+    while True:
+        d = json.loads(_get(f"/v1/partnerships?partner_status=active&limit=200&page={page}"))
+        rows = d.get("partnerships") or []
+        for p in rows:
+            adv = p.get("advertiser") or {}
+            if (p.get("status") or "").lower() != "active" or not adv.get("id"):
+                continue
+            det = json.loads(_get(f"/v2/advertisers/{int(adv['id'])}")).get("advertiser") or {}
+            if not (det.get("features") or {}).get("product_feed"):
+                continue
+            out.append({"mid": int(adv["id"]), "name": (adv.get("name") or det.get("name") or "").strip(),
+                        "lang": NETWORK_LANG.get(int(adv.get("network") or 1), "en"), "domains": domains_of(det.get("url"))})
+        if len(rows) < 200:
+            return out
+        page += 1
+
+
+def base_commission(mid: int) -> float | None:
+    """Taux de base (%) de l'offre active de l'annonceur (règle « is_base_commission »)."""
+    d = json.loads(_get(f"/v1/offers?offer_status=active&advertiser={mid}"))
+    for offer in d.get("offers") or []:
+        for rule in offer.get("offer_rules") or []:
+            if rule.get("is_base_commission"):
+                for c in rule.get("commissions") or []:
+                    tiers = c.get("tiers") or []
+                    if c.get("commission_type") == "sale" and tiers and tiers[0].get("commission") is not None:
+                        return float(tiers[0]["commission"])
+    return None
+
+
+def item_to_row(it: ET.Element) -> dict:
+    """Produit Product Search → ligne aux colonnes du flux Awin (track_prices.FEED_COLUMNS)."""
+    price_el, sale_el = it.find("price"), it.find("saleprice")
+    price = (price_el.text or "").strip() if price_el is not None else ""
+    sale = (sale_el.text or "").strip() if sale_el is not None else ""
+    try:
+        on_sale = bool(sale) and float(sale) < float(price or 0)
+    except ValueError:
+        on_sale = False
+    cat = it.find("category")
+    primary = (cat.findtext("primary") or "").strip() if cat is not None else ""
+    secondary = (cat.findtext("secondary") or "").strip() if cat is not None else ""
+    murl = urllib.parse.parse_qs(urllib.parse.urlsplit(it.findtext("linkurl") or "").query).get("murl", [""])[0]
+    desc = it.find("description")
+    return {
+        "aw_product_id": (it.findtext("linkid") or it.findtext("sku") or "").strip(),
+        "product_name": (it.findtext("productname") or "").strip(),
+        "brand_name": "",
+        "ean": (it.findtext("upccode") or "").strip(),
+        "search_price": sale if on_sale else price,
+        "product_price_old": price if on_sale else "",
+        "currency": (price_el.get("currency") or "") if price_el is not None else "",
+        "in_stock": "1",
+        "merchant_category": " > ".join(x for x in [primary, *secondary.split("~~")] if x),
+        "merchant_deep_link": murl,
+        "merchant_image_url": (it.findtext("imageurl") or "").strip().replace("http://", "https://", 1),
+        "description": ((desc.findtext("short") or desc.findtext("long") or "") if desc is not None else "").strip(),
+    }
+
+
+def rows(mid: int) -> list[dict]:
+    """Catalogue d'un annonceur (lu une fois par relevé : EAN, devise et offres le réutilisent)."""
+    with _lock:
+        if mid in _rows:
+            return _rows[mid]
+    seen: dict[str, dict] = {}
+    total = None
+    for sort in ("asc", "dsc"):
+        for page in range(1, MAX_RESULTS // PAGE + 1):
+            q = urllib.parse.urlencode({"mid": mid, "max": PAGE, "pagenumber": page, "sort": "productname", "sorttype": sort})
+            root = ET.fromstring(_get(f"/productsearch/1.0?{q}"))
+            total = int(root.findtext("TotalMatches") or 0)
+            items = root.findall("item")
+            for it in items:
+                r = item_to_row(it)
+                if r["aw_product_id"]:
+                    seen.setdefault(r["aw_product_id"], r)
+            if len(items) < PAGE or page >= int(root.findtext("TotalPages") or 0):
+                break
+        if (total or 0) <= MAX_RESULTS or len(seen) >= (total or 0):
+            break
+    out = list(seen.values())
+    with _lock:
+        _rows[mid] = out
+    return out
