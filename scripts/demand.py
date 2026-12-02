@@ -41,7 +41,8 @@ HALF_LIFE_DAYS = 7
 SIGNAL_WEIGHT = {"search": 3.0, "rayon_view": 1.5, "product_view": 1.0, "outbound": 4.0, "sale": 15.0,
                  "ai_read": 1.5, "gsc_click": 2.0, "gsc_impression": 0.1, "gsc_query": 0.1}
 K_RAYON, K_SOUS, K_BRAND = 40.0, 20.0, 40.0           # force du lissage (en « signaux équivalents » ; un visiteur en émet plusieurs)
-CLIP_RAYON, CLIP_SOUS, CLIP_BRAND = (0.4, 3.0), (0.5, 2.0), (0.7, 2.0)
+# Bornes resserrées le 03/12 (avant : rayon 0,4 à 3,0) : la demande mesurée penche, elle n'écrase plus un rayon
+CLIP_RAYON, CLIP_SOUS, CLIP_BRAND = (0.6, 1.6), (0.7, 1.5), (0.8, 1.5)
 MIN_EVENTS_MARKET = 30                                 # en dessous, audience par marché fixe (MARKET_WEIGHT)
 VIEW_MARKET = {"fr": "fr", "en": "fr", "uk": "uk", "us": "us", "de": "de", "it": "it", "es": "es"}
 # Noms de gamme → marque (recherches « macbook », « galaxy s24 », « ps5 »…)
@@ -135,7 +136,9 @@ def compute(events: list[dict], counts: dict) -> dict:
                 for b in set(EB[mk]) | {b for b in (base or {})}}
     bglob = brand_lifts("*", nb_glob, None)
     for m in sorted(set(n_r) | {k for k in E if k != "*"}):
-        lifts = rayon_lifts(m, n_r.get(m, {}), glob)
+        # Point de départ d'un marché : la tendance de tous les marchés, à moitié (racine) — sinon une vue sans
+        # données propres (États-Unis, Royaume-Uni) héritait entièrement des goûts mesurés en France (03/12)
+        lifts = rayon_lifts(m, n_r.get(m, {}), {r: v ** 0.5 for r, v in glob.items()})
         out["lift"][m] = {r: round(v, 3) for r, v in lifts.items()}
         out["rayon"][m] = {r: round(RAYON_DEMAND.get(r, 0.5) * clip(v, CLIP_RAYON), 4) for r, v in lifts.items()}
         # Sous-rayons : autour du rayon (attendu = signaux du rayon × part du sous-rayon dans le rayon)

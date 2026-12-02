@@ -168,15 +168,17 @@ def diversify(scores: dict, keys: dict) -> dict:
                 out[mk] *= decay ** i
     return out
 # Demande par rayon : recherches et clics observés sur le site (high-tech surtout, 24/11) et prix moyen du rayon.
-RAYON_DEMAND = {
-    **dict.fromkeys(("smartphones", "ordinateurs", "tv-video", "audio", "ecrans", "photo", "gaming", "objets-connectes",
-                     "petit-electromenager", "gros-electromenager", "peripheriques", "composants-pc"), 1.0),
-    **dict.fromkeys(("reseau-stockage", "impression", "beaute-sante", "maison", "sport", "jouets", "bricolage-jardin",
-                     "animaux"), 0.5),
-    **dict.fromkeys(("mode", "bureau-papeterie", "logiciels", "autres"), 0.25),
-}
-# Audience par marché (24/11 : 3 visites sur 4 et la plupart des lectures par ChatGPT sur la vue française).
-MARKET_WEIGHT = {"fr": 1.0, "uk": 0.7, "us": 0.7, "de": 0.7, "it": 0.7, "es": 0.7}
+# Poids de départ des rayons et des marchés (03/12, demande du propriétaire : « donner sa chance à chaque produit, quel que
+# soit le pays ») : égaux. Ce qui départage les produits, c'est ce qu'ils rapportent (prix × commission, product_value)
+# et une demande mesurée bornée (scripts/demand.py). Avant : électronique 1,0, maison et jouets 0,5, mode 0,25, marchés
+# étrangers 0,7 ; avec la demande mesurée (88 % des visites venant de ChatGPT, surtout pour du high-tech français), TV
+# ×3,0 contre maison 0,2 et mode 0,1 en France, et les vues étrangères héritaient des goûts français.
+RAYON_DEMAND = {**dict.fromkeys(("smartphones", "ordinateurs", "tv-video", "audio", "ecrans", "photo", "gaming",
+                                 "objets-connectes", "petit-electromenager", "gros-electromenager", "peripheriques",
+                                 "composants-pc", "reseau-stockage", "impression", "beaute-sante", "maison", "sport",
+                                 "jouets", "bricolage-jardin", "animaux", "mode", "bureau-papeterie", "logiciels"), 1.0),
+                "autres": 0.5}             # « autres » : produits encore sans rayon
+MARKET_WEIGHT = {"fr": 1.0, "uk": 1.0, "us": 1.0, "de": 1.0, "it": 1.0, "es": 1.0}
 STALE_FEED_FACTOR = 0.5           # flux non mis à jour depuis plus de tp.STALE_FEED_DAYS jours : choisi et classé après
 EXISTING_BONUS = 1.15             # produit déjà dans l'index : gardé à valeur presque égale (pas de va-et-vient)
 # Produit vendu seulement reconditionné (25/11 : 4 500 téléphones et ordinateurs du flux Darty reconditionné
@@ -664,6 +666,14 @@ BAND_LADDER = (10, 15, 20, 25, 30, 40, 50, 60, 75, 100, 150, 200, 250, 300, 400,
                2000, 2500, 3000, 4000, 5000)
 BRAND_MIN, BRAND_MAX, BRAND_ITEMS = 6, 300, 24
 LOWS_ITEMS = 60
+# Idées cadeaux (03/12, jusqu'à Noël) : par budget, tous les rayons qui s'offrent, à tour de rôle (jamais un rayon qui
+# occupe toute la page), les meilleurs produits de chaque rayon d'abord (mix). Rayon de départ décalé chaque jour.
+GIFT_BANDS = (20, 30, 50, 100, 200)
+GIFT_FLOOR = 0.4                   # « à moins de 50 » : à partir de 20 (pas de cadeau à 3 €)
+GIFT_ITEMS = 24
+GIFT_RAYONS = ("jouets", "beaute-sante", "mode", "maison", "sport", "audio", "gaming", "objets-connectes", "photo",
+               "petit-electromenager", "animaux", "bricolage-jardin", "smartphones", "ordinateurs", "tv-video", "ecrans",
+               "peripheriques", "bureau-papeterie")
 ITEM_FIELDS = ("title", "brand", "image_url", "min_price", "max_price", "old_price", "merchants_count", "best_merchant",
                "drop_pct", "prev_price", "price_changed_at", "lowest_since")
 
@@ -759,6 +769,29 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         lows.sort(key=lambda k: (-(ok[k]["row"]["drop_pct"] or 0), mix(k)))
         files[f"pages/lows/{m}.json"] = {"date": today, "n": len(lows), "items": [item(k) for k in lows[:LOWS_ITEMS]]}
 
+        by_gift = defaultdict(list)
+        for k in ok:
+            e = existing.get((m, k)) or {}
+            ray = e.get("rayon") or rayon_of.get((m, k))
+            if ray in GIFT_RAYONS:
+                by_gift[ray].append(k)
+        for keys in by_gift.values():
+            keys.sort(key=mix)
+        shift = datetime.fromisoformat(today).toordinal()
+        order = [r for r in GIFT_RAYONS if by_gift.get(r)]
+        order = order[shift % len(order):] + order[:shift % len(order)] if order else []
+        gifts = {}
+        for t in GIFT_BANDS:
+            pools = {r: [k for k in by_gift[r] if GIFT_FLOOR * t <= ok[k]["row"]["min_price"] <= t] for r in order}
+            picked, i = [], 0
+            while len(picked) < GIFT_ITEMS and any(len(v) > i for v in pools.values()):
+                picked += [pools[r][i] for r in order if len(pools[r]) > i][:GIFT_ITEMS - len(picked)]
+                i += 1
+            if len(picked) >= 8:
+                gifts[str(t)] = {"n": sum(len(v) for v in pools.values()), "rayons": sum(1 for v in pools.values() if v),
+                                 "items": [{**item(k), "rayon": next(r for r in order if k in pools[r])} for k in picked]}
+        files[f"pages/gifts/{m}.json"] = {"date": today, "bands": gifts}
+
         for view in [v for v in SITEMAP_VIEWS if v == m]:          # vues indexables : code du marché (« en » exclu)
             base = f"{SITE}/{view}"
             urls[view] += [f"{base}/guides", f"{base}/marques", f"{base}/prix-les-plus-bas"]
@@ -767,6 +800,8 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
                     urls[view].append(f"{base}/guide/{ray}/{sous}")
                     urls[view] += [f"{base}/guide/{ray}/{sous}/moins-de-{t}" for t in gi["bands"]]
             urls[view] += [f"{base}/marque/{slug}" for slug in bindex]
+            if gifts:
+                urls[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gifts]
     return files, urls
 
 
@@ -1058,6 +1093,9 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
                 for sous, g in sm.items():
                     extra[view] += [f"{base}/guide/{ray}/{sous}"] + [f"{base}/guide/{ray}/{sous}/moins-de-{t}" for t in g.get("bands", [])]
             extra[view] += [f"{base}/marque/{b}" for b in bi]
+            gb = (r2_get_json(f"pages/gifts/{view}.json") or {}).get("bands", {})
+            if gb:
+                extra[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gb]
     for view in SITEMAP_VIEWS:
         base = f"{SITE}/{view}"
         urls = [(base, now, "1.0"), (f"{base}/bons-plans", now, "0.9"), (f"{base}/prix", now, "0.6"),
