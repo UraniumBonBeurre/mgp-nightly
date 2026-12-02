@@ -35,12 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install boto3 (R2)
-        run: pip install --quiet boto3
+        run: pip install --quiet boto3 Pillow           # Pillow : visuels Pinterest (scripts/pin_visuals.py)
 
       - name: Check only
         if: inputs.check
         run: |
-          python3 -c "import catalog_sync, track_prices; import sys; sys.path.insert(0, 'scripts'); import awin_sync, awin_promotions, awin_commissions, classify_categories, classify_rayons, ship_zones, forecast, demand"
+          python3 -c "import catalog_sync, track_prices; import sys; sys.path.insert(0, 'scripts'); import awin_sync, awin_promotions, awin_commissions, classify_categories, classify_rayons, ship_zones, forecast, demand, pin_visuals"
           for k in NEXT_PUBLIC_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY AWIN_PRODUCTDATA_KEY AWIN_API_TOKEN AWIN_PUBLISHER_ID R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET_NAME GOOGLE_AI_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
             [ -n "${!k}" ] || { echo "secret manquant : $k"; exit 1; }
           done
@@ -91,6 +91,17 @@ jobs:
           RAKUTEN_CLIENT_ID: ${{ secrets.RAKUTEN_CLIENT_ID }}          # annonceurs Rakuten acceptés (rakuten.py)
           RAKUTEN_CLIENT_SECRET: ${{ secrets.RAKUTEN_CLIENT_SECRET }}
           RAKUTEN_SID: ${{ secrets.RAKUTEN_SID }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      # Visuels Pinterest des 24 prochaines heures (12 créneaux), publiés un par un par le Worker (worker/src/pinterest.ts)
+      - name: Pinterest visuals
+        id: pins
+        if: ${{ always() && !inputs.check }}
+        run: python3 scripts/pin_visuals.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -178,6 +189,7 @@ jobs:
           [ "$S_COMMISSIONS" = failure ] && f="$f, taux de commission"
           [ "$S_FORECAST" = failure ] && f="$f, prévision des revenus"
           [ "$S_PROMOS" = failure ] && f="$f, codes promo"
+          [ "$S_PINS" = failure ] && f="$f, visuels Pinterest"
           if [ "$S_CATALOG" = failure ] || [ -z "$f" ]; then
             msg="🚨 MyGoodPick : le relevé des prix de cette nuit a échoué. Détail : ${RUN_URL}"
           else
@@ -197,6 +209,7 @@ jobs:
           S_COMMISSIONS: ${{ steps.commissions.outcome }}
           S_FORECAST: ${{ steps.forecast.outcome }}
           S_PROMOS: ${{ steps.promos.outcome }}
+          S_PINS: ${{ steps.pins.outcome }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
