@@ -4,9 +4,10 @@ scripts/pin_visuals.py — Visuels Pinterest des 24 prochaines heures (chaque nu
 =================================================================================================================
 
 Une épingle toutes les 2 heures (worker/src/pinterest.ts) : pour chacun des 12 prochains créneaux, un produit choisi et
-un visuel vertical 1000 × 1500 (bandeau « idée cadeau · moins de 50 € » ou « prix en baisse · −17 % », titre, photo sur
-carte blanche, pastille prix, boutiques comparées, mygoodpick.net), déposés dans R2 : pins/queue/{créneau}.jpg et .json
-(vue, type, produit). Le Worker publie celui du créneau, avec le titre, la description et le lien qu'il calcule.
+un visuel vertical 1000 × 1500, peu de texte mais gros (03/12, choix du propriétaire) : nom court et complet, produit
+détouré en grand, prix énorme, pastille de réduction, mygoodpick.net. Style « Vitrine de Noël » (nuit étoilée, ruban rouge)
+jusqu'au 25 décembre, puis « Sticker » (style du site : contours noirs, ombres pleines, pastille prix). Déposés dans R2 :
+pins/queue/{créneau}.jpg et .json (vue, type, produit). Le Worker publie celui du créneau, avec le titre, la description et le lien qu'il calcule.
 
 Choix des produits (jamais un produit déjà épinglé dans la vue depuis 90 jours, table pin_posts) :
   - idée cadeau (jusqu'à Noël) : pages idées cadeaux du relevé (R2 pages/gifts/{marché}.json, rayons à tour de rôle),
@@ -23,6 +24,7 @@ Usage :
 import argparse
 import io
 import json
+import random
 import re
 import sys
 import urllib.request
@@ -51,22 +53,13 @@ MIN_PHOTO = 300                                                # côté le plus 
 ITEM_COLS = "ean,slug,title,brand,image_url,min_price,max_price,old_price,merchants_count,best_merchant,drop_pct,prev_price,price_changed_at,lowest_since,rayon"
 
 W, H = 1000, 1500
-BG = {"gift": ((74, 58, 209), (46, 34, 150)), "deal": ((13, 122, 110), (6, 80, 72))}
-CORAL, WHITE = (255, 106, 77), (255, 255, 255)
-TXT = {
-    "fr": {"gift": "IDÉE CADEAU · MOINS DE {b}", "deal": "PRIX EN BAISSE · −{d} %", "at": "chez {m}",
-           "cmp": "Prix comparé chez {n} boutiques", "foot": "Prix du jour et historique des prix"},
-    "uk": {"gift": "GIFT IDEA · UNDER {b}", "deal": "PRICE DROP · −{d}%", "at": "at {m}",
-           "cmp": "Compared across {n} UK stores", "foot": "Today's prices and price history"},
-    "us": {"gift": "GIFT IDEA · UNDER {b}", "deal": "PRICE DROP · −{d}%", "at": "at {m}",
-           "cmp": "Compared across {n} US stores", "foot": "Today's prices and price history"},
-    "de": {"gift": "GESCHENKIDEE · UNTER {b}", "deal": "PREIS GESENKT · −{d} %", "at": "bei {m}",
-           "cmp": "Bei {n} Shops verglichen", "foot": "Tagespreise und Preisverlauf"},
-    "it": {"gift": "IDEA REGALO · SOTTO {b}", "deal": "PREZZO IN CALO · −{d}%", "at": "da {m}",
-           "cmp": "Confrontato in {n} negozi", "foot": "Prezzi del giorno e storico"},
-    "es": {"gift": "IDEA DE REGALO · MENOS DE {b}", "deal": "BAJADA DE PRECIO · −{d} %", "at": "en {m}",
-           "cmp": "Comparado en {n} tiendas", "foot": "Precios del día e historial"},
-}
+ASSETS = Path(__file__).parent.parent / "assets"
+INK, WHITE = (17, 17, 17), (255, 255, 255)
+RED, PINK, PEACH, TEAL, YELLOW = (255, 62, 53), (255, 120, 179), (255, 200, 108), (65, 198, 193), (247, 174, 61)
+PINK_BG, TEAL_BG = (255, 221, 236), (207, 240, 238)
+# Mots de liaison : un nom trop long est coupé juste avant (« LEGO Marvel Groot en Tenue de Ravageur » → « LEGO Marvel Groot »)
+STOP = {"en", "de", "du", "des", "la", "le", "les", "et", "avec", "pour", "à", "a", "au", "of", "the", "and", "with", "for",
+        "mit", "und", "für", "der", "die", "das", "con", "per", "di", "da", "y", "para", "el"}
 
 
 # ── Fonctions pures (tests/test_pin_visuals.py) ─────────────────────────────
@@ -91,21 +84,37 @@ def money(v: float, view: str, cents: bool = True) -> str:
     return s.replace(",", " ").replace(".", ",") + " €"
 
 
-def label(view: str, kind: str, budget: int | None, drop: float | None) -> str:
-    t = TXT[view]
-    return t["gift"].format(b=money(budget or 0, view, cents=False)) if kind == "gift" else t["deal"].format(d=round(drop or 0))
-
-
 def budget_for(price: float) -> int:
     return next((b for b in GIFT_BANDS if price <= b), GIFT_BANDS[-1])
 
 
-def merchant_line(view: str, n: int, shop: str | None) -> str:
-    t = TXT[view]
-    shop = (shop or "").rstrip(".")
-    if n >= 2:
-        return t["cmp"].format(n=n) + (" · " + t["at"].format(m=shop) if shop else "")
-    return t["at"].format(m=shop) if shop else ""
+def style_for(t: datetime) -> str:
+    """Vitrine de Noël jusqu'au 25 décembre, puis Sticker (choix du propriétaire, 03/12)."""
+    return "noel" if t < GIFTS_END else "sticker"
+
+
+def name_of(title: str) -> str:
+    """Nom d'accroche : avant « - », « ( », « , » ; sans tailles (« 17 cm »…) ni références numériques longues (« 76341 »)."""
+    t = re.sub(r"\[[^\]]*\]", " ", title or "").strip()                       # « [Officiel] Friteuse… »
+    for sep in (" - ", " – ", " | ", "|", "("):
+        if sep in t and t.index(sep) > 8:
+            t = t[:t.index(sep)]
+    m = re.search(r",(?!\d)", t)                                                # virgule, sauf « 6,5 L »
+    if m and m.start() > 8:
+        t = t[:m.start()]
+    t = re.sub(r"\s\d+([.,]\d+)?\s?(cm|mm|pouces|zoll|\"|”|l|kg|w|ml)(\s|$).*$", "", t, flags=re.IGNORECASE)
+    return " ".join(w for w in t.split() if not re.fullmatch(r"\d{4,}", w)).strip()
+
+
+def discount(item: dict) -> int | None:
+    """Pastille de réduction : baisse constatée, sinon écart avec la boutique la plus chère (au moins 5 %)."""
+    if item.get("drop_pct") and item["drop_pct"] >= 5:
+        return round(item["drop_pct"])
+    lo, hi = item.get("min_price"), item.get("max_price")
+    if (item.get("merchants_count") or 1) >= 2 and lo and hi and hi > lo:
+        pct = round(100 * (1 - lo / hi))
+        return pct if pct >= 5 else None
+    return None
 
 
 def _font(name: str, size: int, weight: bytes):
@@ -114,66 +123,192 @@ def _font(name: str, size: int, weight: bytes):
     return f
 
 
-def _wrap(draw, text: str, font, width: int, lines: int) -> list[str]:
-    words, out, cur = text.split(), [], ""
-    for w in words:
-        t = f"{cur} {w}".strip()
-        if draw.textlength(t, font=font) <= width:
-            cur = t
-        else:
-            out.append(cur)
-            cur = w
-            if len(out) == lines:
-                break
-    if len(out) < lines and cur:
+def _fits(d, words, fname, weight, width, lines, big, small):
+    for size in range(big, small - 1, -4):
+        f = _font(fname, size, weight)
+        out, cur = [], ""
+        for w in words:
+            t = f"{cur} {w}".strip()
+            if d.textlength(t, font=f) <= width:
+                cur = t
+            else:
+                out.append(cur)
+                cur = w
         out.append(cur)
-    if " ".join(out) != " ".join(words) and out:
-        while out[-1] and draw.textlength(out[-1] + " …", font=font) > width:
-            out[-1] = out[-1].rsplit(" ", 1)[0] if " " in out[-1] else out[-1][:-1]
-        out[-1] += " …"
-    return out
+        if len(out) <= lines and all(d.textlength(x, font=f) <= width for x in out):
+            return out, f, size
+    return None
 
 
-def compose(item: dict, view: str, kind: str, budget: int | None, photo: Image.Image) -> Image.Image:
-    """Visuel 1000 × 1500 de l'épingle."""
-    top, bottom = BG[kind]
-    img = Image.composite(Image.new("RGB", (W, H), bottom), Image.new("RGB", (W, H), top),
-                          Image.linear_gradient("L").resize((W, H)).rotate(35))
+def fit_title(d, text, fname, weight, width, lines=2, big=118, small=80, upper=False):
+    """Plus grande taille où le nom tient (une ligne si elle tient en grand, sinon deux) ; trop long : coupé avant le premier
+    mot de liaison, à défaut mot par mot. Jamais de « … » (demande du propriétaire, 03/12)."""
+    words = (text.upper() if upper else text).split()
+    got = _fits(d, words, fname, weight, width, 1, big, max(small, 90)) or _fits(d, words, fname, weight, width, lines, big, small)
+    if got:
+        return got
+    for cut in range(2, len(words)):
+        if words[cut].lower() in STOP and (got := _fits(d, words[:cut], fname, weight, width, lines, big, small)):
+            return got
+    while len(words) > 1:
+        words = words[:-1]
+        while len(words) > 1 and words[-1].lower() in STOP:
+            words = words[:-1]
+        if got := _fits(d, words, fname, weight, width, lines, big, small):
+            return got
+    return [" ".join(words)], _font(fname, small, weight), small
+
+
+def cutout(photo: Image.Image) -> tuple[Image.Image, bool]:
+    """Produit détouré si la photo est sur fond blanc (fond relié aux bords rendu transparent) ; sinon la photo telle quelle."""
+    im = photo.convert("RGB")
+    im.thumbnail((900, 900), Image.LANCZOS)
+    w, h = im.size
+    corners = [im.getpixel(p) for p in ((1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2))]
+    if not all(min(c) > 228 for c in corners):
+        return im.convert("RGBA"), False
+    marker = (255, 0, 254)
+    work = im.copy()
+    seeds = [(i, 0) for i in range(0, w, 30)] + [(i, h - 1) for i in range(0, w, 30)] + [(0, j) for j in range(0, h, 30)] + [(w - 1, j) for j in range(0, h, 30)]
+    for x, y in seeds:
+        px = work.getpixel((x, y))
+        if px != marker and min(px) > 228:
+            ImageDraw.floodfill(work, (x, y), marker, thresh=26)
+    r, g, b = work.split()
+    hit = Image.eval(r, lambda v: 255 if v == 255 else 0)
+    hit = Image.composite(hit, Image.new("L", (w, h), 0), Image.eval(g, lambda v: 255 if v == 0 else 0))
+    hit = Image.composite(hit, Image.new("L", (w, h), 0), Image.eval(b, lambda v: 255 if v == 254 else 0))
+    mask = Image.eval(hit, lambda v: 255 - v).filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(1.2))
+    out = im.convert("RGBA")
+    out.putalpha(mask)
+    box = mask.getbbox()
+    return (out.crop(box), True) if box else (im.convert("RGBA"), False)
+
+
+def _fit(img, bw, bh):
+    r = min(bw / img.width, bh / img.height)
+    return img.resize((max(1, int(img.width * r)), max(1, int(img.height * r))), Image.LANCZOS)
+
+
+def _card(img: Image.Image, cut: bool) -> Image.Image:
+    """Photo non détourée : posée sur une carte blanche arrondie."""
+    if cut:
+        return img
+    pad = 36
+    c = Image.new("RGBA", (img.width + 2 * pad, img.height + 2 * pad), (0, 0, 0, 0))
+    ImageDraw.Draw(c).rounded_rectangle((0, 0, c.width - 1, c.height - 1), radius=40, fill=WHITE)
+    c.alpha_composite(img, (pad, pad))
+    return c
+
+
+def _shadow(canvas, im, x, y, blur=24, op=90, dy=20):
+    a = im.split()[-1].point(lambda v: v * op // 255)
+    sh = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    sh.putalpha(a)
+    layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    layer.alpha_composite(sh, (x, y + dy))
+    canvas.alpha_composite(layer.filter(ImageFilter.GaussianBlur(blur)))
+
+
+def _badge(text, diam, fill, fg, rot):
+    b = Image.new("RGBA", (diam + 24, diam + 24), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(b)
+    bd.ellipse((12, 12, diam + 12, diam + 12), fill=INK)
+    bd.ellipse((0, 0, diam, diam), fill=fill, outline=INK, width=7)
+    size = int(diam * 0.34)
+    f = _font("LeagueSpartan", size, b"Black")
+    while bd.textlength(text, font=f) > diam * 0.82:
+        size -= 4
+        f = _font("LeagueSpartan", size, b"Black")
+    bd.text((diam / 2, diam / 2 + size * 0.06), text, font=f, fill=fg, anchor="mm")
+    return b.rotate(rot, resample=Image.BICUBIC, expand=True)
+
+
+def _site(img, y, color, size, logo_size, x=None):
     d = ImageDraw.Draw(img)
-    text = label(view, kind, budget, item.get("drop_pct"))
-    fl = _font("Inter", 30, b"Bold")
-    d.rounded_rectangle((60, 64, 60 + d.textlength(text, font=fl) + 48, 122), radius=29, fill=WHITE)
-    d.text((84, 93), text, font=fl, fill=bottom, anchor="lm")
-    ft = _font("SpaceGrotesk", 64, b"Bold")
-    y = 160
-    for ln in _wrap(d, item["title"], ft, 880, 2):
-        d.text((60, y), ln, font=ft, fill=WHITE)
-        y += 76
-    card_top, card_bot = y + 36, 1180
-    shadow = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(shadow).rounded_rectangle((70, card_top + 18, 930, card_bot + 18), radius=48, fill=110)
-    img.paste((0, 0, 0), mask=shadow.filter(ImageFilter.GaussianBlur(22)))
+    f = _font("LeagueSpartan", size, b"ExtraBold")
+    lg = Image.open(ASSETS / "logo.png").convert("RGBA").resize((logo_size, logo_size), Image.LANCZOS)
+    tw = logo_size + 18 + d.textlength("mygoodpick.net", font=f)
+    x0 = int((W - tw) / 2) if x is None else x
+    img.alpha_composite(lg, (x0, y))
+    d.text((x0 + logo_size + 18, y + logo_size / 2 + 4), "mygoodpick.net", font=f, fill=color, anchor="lm")
+
+
+def _sparkle(d, x, y, r, col):
+    d.polygon([(x, y - r), (x + r * 0.22, y - r * 0.22), (x + r, y), (x + r * 0.22, y + r * 0.22), (x, y + r),
+               (x - r * 0.22, y + r * 0.22), (x - r, y), (x - r * 0.22, y - r * 0.22)], fill=col)
+
+
+def compose_noel(item: dict, view: str, prod: Image.Image, cut: bool) -> Image.Image:
+    """Vitrine de Noël : nuit étoilée, nom en grand italique, produit sur podium lumineux, prix énorme sur ruban rouge."""
+    img = Image.new("RGBA", (W, H), (17, 17, 17, 255))
+    grad = Image.radial_gradient("L").resize((1600, 1600)).crop((300, 100, 1300, 1600))
+    img.paste((48, 40, 40), mask=Image.eval(grad, lambda v: 255 - v).point(lambda v: int(v * 0.75)))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((60, card_top, 940, card_bot), radius=48, fill=WHITE)
-    p = photo.convert("RGBA")
-    box_h = card_bot - card_top - 140
-    p.thumbnail((740, box_h), Image.LANCZOS)
-    img.paste(p, (60 + (880 - p.width) // 2, card_top + 60 + (box_h - p.height) // 2), p)
+    rnd = random.Random(item.get("ean") or "x")
+    for _ in range(80):
+        x, y = rnd.randint(0, W), rnd.randint(0, H)
+        d.ellipse((x, y, x + 3, y + 3), fill=(255, 255, 255, rnd.randint(60, 160)))
+    lines, f, size = fit_title(d, name_of(item["title"]), "PlayfairItalic", b"Bold Italic", 900, big=124, small=84)
+    y = 70
+    for ln in lines:
+        d.text((W / 2, y + size / 2), ln, font=f, fill=WHITE, anchor="mm")
+        y += int(size * 1.08)
+    for _ in range(10):
+        _sparkle(d, rnd.randint(40, W - 40), rnd.randint(y + 20, y + 260), rnd.randint(10, 22), rnd.choice([PEACH, PINK, YELLOW]) + (255,))
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((120, y + 40, 880, y + 800), fill=PEACH + (120,))
+    img.alpha_composite(glow.filter(ImageFilter.GaussianBlur(90)))
     d = ImageDraw.Draw(img)
-    fp = _font("SpaceGrotesk", 78, b"Bold")
-    price = money(item["min_price"], view)
-    x1, y1 = 940 - d.textlength(price, font=fp) - 64, card_bot - 70
-    d.rounded_rectangle((x1, y1, 940, y1 + 120), radius=34, fill=CORAL)
-    d.text((x1 + 32, y1 + 60), price, font=fp, fill=WHITE, anchor="lm")
-    line = merchant_line(view, item.get("merchants_count") or 1, item.get("best_merchant"))
-    fm = _font("Inter", 34, b"SemiBold")
-    while line and d.textlength(line, font=fm) > 880:
-        line = line[:-2].rstrip() + "…"
-    d.text((60, 1290), line, font=fm, fill=WHITE)
-    d.line((60, 1372, 940, 1372), fill=WHITE, width=2)
-    d.text((60, 1420), "mygoodpick.net", font=_font("SpaceGrotesk", 44, b"Bold"), fill=WHITE, anchor="lm")
-    d.text((940, 1420), TXT[view]["foot"], font=_font("Inter", 28, b"Medium"), fill=WHITE, anchor="rm")
+    floor = 1090
+    d.ellipse((200, floor - 40, 800, floor + 40), fill=(255, 200, 108, 100))
+    pi = _fit(_card(prod, cut), 720, floor - y - 40)
+    px, py = (W - pi.width) // 2, floor - pi.height
+    _shadow(img, pi, px, py, blur=20, op=120, dy=10)
+    img.alpha_composite(pi, (px, py))
+    d = ImageDraw.Draw(img)
+    d.polygon([(0, 1150), (W, 1110), (W, 1330), (0, 1370)], fill=RED + (255,))
+    pct = discount(item)
+    d.text((60 if pct else W / 2, 1245), money(item["min_price"], view), font=_font("LeagueSpartan", 150, b"Black"), fill=WHITE,
+           anchor="lm" if pct else "mm")
+    if pct:
+        dc = _badge(f"−{pct} %", 250, YELLOW, INK, rot=12)
+        img.alpha_composite(dc, (W - dc.width - 10, 1020))
+    _site(img, 1392, WHITE, 54, 84)
     return img
+
+
+def compose_sticker(item: dict, view: str, kind: str, prod: Image.Image, cut: bool) -> Image.Image:
+    """Sticker (style du site) : nom en capitales, produit sur carte à contour noir et ombre pleine, prix en pastille."""
+    bg = PINK_BG if kind == "gift" else TEAL_BG
+    img = Image.new("RGBA", (W, H), bg + (255,))
+    d = ImageDraw.Draw(img)
+    d.ellipse((640, -180, 1200, 380), fill=(PINK if kind == "gift" else TEAL) + (255,))
+    lines, f, size = fit_title(d, name_of(item["title"]), "LeagueSpartan", b"Black", 880, upper=True)
+    y = 64
+    for ln in lines:
+        d.text((56, y), ln, font=f, fill=INK)
+        y += int(size * 0.98)
+    card = (56, y + 34, 930, 1210)
+    d.rounded_rectangle((card[0] + 18, card[1] + 18, card[2] + 18, card[3] + 18), radius=48, fill=INK)
+    d.rounded_rectangle(card, radius=48, fill=WHITE, outline=INK, width=7)
+    pi = _fit(prod, 760, card[3] - card[1] - 120)
+    px, py = card[0] + (card[2] - card[0] - pi.width) // 2, card[1] + (card[3] - card[1] - pi.height) // 2 - 10
+    if cut:
+        _shadow(img, pi, px, py, blur=18, op=60, dy=16)
+    img.alpha_composite(pi, (px, py))
+    pr = _badge(money(item["min_price"], view), 400, RED, WHITE, rot=-8)
+    img.alpha_composite(pr, (W - pr.width + 10, card[3] - pr.height + 120))
+    if pct := discount(item):
+        img.alpha_composite(_badge(f"−{pct} %", 230, YELLOW, INK, rot=10), (20, card[1] - 30))
+    _site(img, 1372, INK, 58, 96, x=56)
+    return img
+
+
+def compose(item: dict, view: str, kind: str, budget: int | None, photo: Image.Image, style: str = "noel") -> Image.Image:
+    """Visuel 1000 × 1500 de l'épingle (style : « noel » jusqu'au 25/12, puis « sticker »)."""
+    prod, cut = cutout(photo)
+    return compose_noel(item, view, prod, cut) if style == "noel" else compose_sticker(item, view, kind, prod, cut)
 
 
 # ── Choix des produits ──────────────────────────────────────────────────────
@@ -244,7 +379,8 @@ def main():
                 continue
             k = "gift" if budget else "deal"
             buf = io.BytesIO()
-            compose(item, view, k, budget, photo).convert("RGB").save(buf, "JPEG", quality=88, optimize=True)
+            style = style_for(datetime.fromtimestamp(slot * SLOT_MS / 1000, tz=timezone.utc))
+            compose(item, view, k, budget, photo, style).convert("RGB").save(buf, "JPEG", quality=88, optimize=True)
             meta = {"view": view, "kind": k, "item": {f: item.get(f) for f in ITEM_COLS.split(",")}, "budget": budget}
             if args.dry_run:
                 (out_dir / f"{slot}-{view}-{k}.jpg").write_bytes(buf.getvalue())
