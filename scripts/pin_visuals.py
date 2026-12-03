@@ -240,7 +240,7 @@ def _sparkle(d, x, y, r, col):
 
 
 def compose_noel(item: dict, view: str, prod: Image.Image, cut: bool) -> Image.Image:
-    """Vitrine de Noël : nuit étoilée, nom en grand italique, produit sur podium lumineux, prix énorme sur ruban rouge."""
+    """Vitrine de Noël : nuit étoilée, nom en très grand (League Spartan), produit sur podium lumineux, prix énorme sur ruban rouge."""
     img = Image.new("RGBA", (W, H), (17, 17, 17, 255))
     grad = Image.radial_gradient("L").resize((1600, 1600)).crop((300, 100, 1300, 1600))
     img.paste((48, 40, 40), mask=Image.eval(grad, lambda v: 255 - v).point(lambda v: int(v * 0.75)))
@@ -249,7 +249,8 @@ def compose_noel(item: dict, view: str, prod: Image.Image, cut: bool) -> Image.I
     for _ in range(80):
         x, y = rnd.randint(0, W), rnd.randint(0, H)
         d.ellipse((x, y, x + 3, y + 3), fill=(255, 255, 255, rnd.randint(60, 160)))
-    lines, f, size = fit_title(d, name_of(item["title"]), "PlayfairItalic", b"Bold Italic", 900, big=124, small=84)
+    # Police du prix et du site (League Spartan, très grasse, droite) : plus lisible que l'italique fin (03/12)
+    lines, f, size = fit_title(d, name_of(item["title"]), "LeagueSpartan", b"Black", 900, big=118, small=80)
     y = 70
     for ln in lines:
         d.text((W / 2, y + size / 2), ln, font=f, fill=WHITE, anchor="mm")
