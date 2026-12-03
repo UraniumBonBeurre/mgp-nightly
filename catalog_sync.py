@@ -423,6 +423,48 @@ def variant_key(title: str) -> str:
     return " ".join(out)
 
 
+# Pages « modèle » (03/12) : toutes les versions (stockage, couleur) d'un téléphone, pour les questions posées aux IA et à
+# Google (« prix iPhone 18 Pro », « Galaxy S26 le moins cher »), qui portent sur un modèle et non sur un code-barres.
+MODEL_RAYONS = ("smartphones",)
+MODEL_MIN = 2                      # versions (codes-barres) au moins pour une page
+_CAPACITY = re.compile(r"\b(\d{1,4})\s?(go|gb|to|tb)\b", re.IGNORECASE)
+_SCREEN = re.compile(r"\b\d{1,2}[.,]\d{1,2}\s*(?:\"|”|''|pouces|inch(?:es)?|zoll|pollici|pulgadas)?|\b\d{1,2}\s*(?:\"|”|pouces|inch)", re.IGNORECASE)
+_PHONE_NOISE = {"smartphone", "telephone", "portable", "mobile", "debloque", "unlocked", "double", "dual", "sim", "nano", "esim",
+                "e", "4g", "5g", "lte", "nfc", "oled", "amoled", "android", "handy", "cellulare", "movil", "libre", "telefono",
+                "go", "gb", "ram", "to", "tb", "et", "and", "und", "y"}
+_PHONE_EXCLUDE = re.compile(r"\b(coque|etui|housse|protection|protege|verre|film|chargeur|cable|support|adaptateur|stylet|bracelet|"
+                        r"ecouteurs?|case|cover|charger|protector|bundle|reconditionn\w*|refurbished|occasion|lot|pack|hulle|"
+                        r"schutz|custodia|funda)\b", re.IGNORECASE)
+
+
+def _fold_accents(s: str) -> str:
+    t = unicodedata.normalize("NFKD", (s or "").lower())
+    return "".join(c for c in t if not unicodedata.combining(c))
+
+
+def model_of(title: str, brand: str | None) -> tuple[str, str, str] | None:
+    """(clé, nom affiché, capacité) d'un téléphone : titre coupé avant la capacité de stockage, sans taille d'écran,
+    couleur ni mots techniques (5G, double SIM…) ; « + » et « XL » gardés (« Galaxy S26+ » ≠ « Galaxy S26 »). Marque
+    ajoutée devant si le titre ne la porte pas. None : accessoire, reconditionné, lot, ou pas de capacité."""
+    if not title or _PHONE_EXCLUDE.search(_fold_accents(title)):
+        return None
+    caps = list(_CAPACITY.finditer(title))
+    if not caps:
+        return None
+    head = re.sub(r"[()\[\]/]", " ", title[:caps[0].start()])        # « Phone (4a) Pro » : contenu gardé
+    head = _SCREEN.sub(" ", re.sub(r"(\w)\+", r"\1 +", head))
+    toks = [t for t in re.findall(r"[A-Za-z0-9À-ÿ]+|\+", head) if _fold_accents(t) not in _PHONE_NOISE and _fold_accents(t) not in _COLOURS]
+    b = (brand or "").strip()
+    if b and toks and _fold_accents(toks[0]) != _fold_accents(b.split()[0]):
+        toks = b.split() + toks
+    if len(toks) < 2:
+        return None
+    key = " ".join("plus" if t == "+" else _fold_accents(t) for t in toks)
+    name = " ".join(toks).replace(" +", "+")
+    last = caps[-1]
+    return key, name, f"{last.group(1)} {last.group(2).upper().replace('GO', 'Go').replace('TO', 'To')}"
+
+
 def guess_rayon(row: dict, prev_rayon: str | None, rules: dict, merchant_key: str | None) -> str:
     """Rayon d'un produit : celui de l'index s'il existe, sinon celui de sa catégorie décidé par Gemini
     (category_rayons, scripts/classify_categories.py), sinon les mots-clés de la catégorie, sinon le rayon par défaut
@@ -769,6 +811,32 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         lows.sort(key=lambda k: (-(ok[k]["row"]["drop_pct"] or 0), mix(k)))
         files[f"pages/lows/{m}.json"] = {"date": today, "n": len(lows), "items": [item(k) for k in lows[:LOWS_ITEMS]]}
 
+        models = defaultdict(list)
+        for k, p in ok.items():
+            e = existing.get((m, k)) or {}
+            if (e.get("rayon") or rayon_of.get((m, k))) in MODEL_RAYONS and (mo := model_of(p["row"].get("title"), p["row"].get("brand"))):
+                models[mo[0]].append((k, mo[1], mo[2]))
+        mindex, mbuckets = {}, defaultdict(dict)
+        for key, members in models.items():
+            if len({k for k, _, _ in members}) < MODEL_MIN:
+                continue
+            name = max({nm for _, nm, _ in members}, key=lambda nm: (sum(1 for _, x, _ in members if x == nm), -len(nm)))
+            slug = tp.slugify(name)
+            if not slug or slug in mindex:
+                continue
+            keys = sorted({k for k, _, _ in members}, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))
+            cap = {k: c for k, _, c in members}
+            variants = [{**item(k), "capacity": cap[k]} for k in keys]
+            mindex[slug] = {"name": name, "n": len(keys), "min": ok[keys[0]]["row"]["min_price"]}
+            mbuckets[hashlib.sha1(slug.encode()).hexdigest()[0]][slug] = {
+                "name": name, "brand": ok[keys[0]]["row"].get("brand"), "n": len(keys), "min": item(keys[0]), "variants": variants,
+                "merchants": len({ok[k]["row"].get("best_merchant") for k in keys if ok[k]["row"].get("best_merchant")})}
+            for k in keys:
+                prods[k]["doc"].setdefault("r", {}).update({"model_slug": slug, "model_name": name})
+        for h, data in mbuckets.items():
+            files[f"pages/models/{m}/{h}.json"] = {"date": today, "models": data}
+        files[f"pages/models/{m}/index.json"] = {"date": today, "models": mindex}
+
         by_gift = defaultdict(list)
         for k in ok:
             e = existing.get((m, k)) or {}
@@ -802,6 +870,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             urls[view] += [f"{base}/marque/{slug}" for slug in bindex]
             if gifts:
                 urls[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gifts]
+            urls[view] += [f"{base}/modele/{slug}" for slug in mindex]
     return files, urls
 
 
@@ -1093,6 +1162,7 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
                 for sous, g in sm.items():
                     extra[view] += [f"{base}/guide/{ray}/{sous}"] + [f"{base}/guide/{ray}/{sous}/moins-de-{t}" for t in g.get("bands", [])]
             extra[view] += [f"{base}/marque/{b}" for b in bi]
+            extra[view] += [f"{base}/modele/{slug}" for slug in (r2_get_json(f"pages/models/{view}/index.json") or {}).get("models", {})]
             gb = (r2_get_json(f"pages/gifts/{view}.json") or {}).get("bands", {})
             if gb:
                 extra[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gb]
