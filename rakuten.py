@@ -122,7 +122,7 @@ def item_to_row(it: ET.Element) -> dict:
     price = (price_el.text or "").strip() if price_el is not None else ""
     sale = (sale_el.text or "").strip() if sale_el is not None else ""
     try:
-        on_sale = bool(sale) and float(sale) < float(price or 0)
+        on_sale = bool(sale) and 0 < float(sale) < float(price or 0)        # Miele (03/12) : « 0 » = pas de promotion
     except ValueError:
         on_sale = False
     cat = it.find("category")
