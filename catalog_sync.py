@@ -436,10 +436,18 @@ _SCREEN = re.compile(r"\b\d{1,2}[.,]\d{1,2}\s*(?:\"|”|''|pouces|inch(?:es)?|zo
 _PHONE_NOISE = {"smartphone", "telephone", "portable", "mobile", "debloque", "unlocked", "double", "dual", "sim", "nano", "esim",
                 "e", "4g", "5g", "lte", "nfc", "oled", "amoled", "android", "handy", "cellulare", "movil", "libre", "telefono",
                 "go", "gb", "ram", "to", "tb", "et", "and", "und", "y",
-                "puce", "chip", "wifi", "wi", "fi", "cellular", "tablette", "tablet", "tdd", "fdd"}
+                "puce", "chip", "wifi", "wi", "fi", "cellular", "tablette", "tablet", "tdd", "fdd",
+                # 04/12 : couleurs de constructeur restées dans les noms (« Z Fold 7 Noir Absolu », « S26 FE Vert d'eau »)
+                "graphite", "absolu", "nuit", "lavande", "eau", "d", "titane", "titanium", "minuit", "midnight", "starlight",
+                "lumiere", "stellaire", "tactile"}
+# 04/12 : mot après lequel le titre ne décrit plus le modèle (« Xiaomi 18 Pro Conçu avec Leica », « S26 Ultra Entreprise
+# Edition », « iPhone 17 16 cm iOS 26 USB Type C ») ; référence constructeur (« S938U1 », « MJT64QN ») : coupée aussi.
+_MODEL_STOP = {"avec", "with", "mit", "con", "concu", "designed", "entreprise", "enterprise", "edition", "cm", "ios", "android", "usb", "rom",
+               "sm", "intel", "snapdragon", "mediatek", "exynos", "copilot"}         # tablettes : « SM-X230 », processeur
+_PART_NUMBER = re.compile(r"[A-Z]+\d+[A-Z]+\d*")
 _PHONE_EXCLUDE = re.compile(r"\b(coque|etui|housse|protection|protege|verre|film|chargeur|cable|support|adaptateur|stylet|bracelet|"
                         r"ecouteurs?|case|cover|charger|protector|bundle|reconditionn\w*|refurbished|occasion|lot|pack|hulle|"
-                        r"schutz|custodia|funda)\b", re.IGNORECASE)
+                        r"schutz|custodia|funda|memory card|carte memoire)\b", re.IGNORECASE)
 
 
 def _fold_accents(s: str) -> str:
@@ -458,10 +466,16 @@ def model_of(title: str, brand: str | None) -> tuple[str, str, str, str] | None:
     if not caps:
         return None
     head = re.sub(r"[()\[\]/]", " ", title[:caps[0].start()])        # « Phone (4a) Pro » : contenu gardé
+    head = re.sub(r"\b\d{1,3}(?:[.,]\d{1,2})?\s*cm\b", " ", head, flags=re.IGNORECASE)        # « 16 cm », « 15,8 cm »
     head = re.sub(r"\b(\d{1,2}(?:[.,]\d{1,2})?)[- ]?(?:inch|inches|in\b|zoll|pollici|pulgadas)", r'\1"', head, flags=re.IGNORECASE)   # « 11-inch »
     head = re.sub(r"\s\+(\s|$)", " ", head)                                # « Wi-Fi + Cellular » : « + » isolé retiré
     head = _SCREEN.sub(" ", re.sub(r"(\w)\+", r"\1 +", head))
-    toks = [t for t in re.findall(r"[A-Za-z0-9À-ÿ]+|\+", head) if _fold_accents(t) not in _PHONE_NOISE and _fold_accents(t) not in _COLOURS]
+    raw = re.findall(r"[A-Za-z0-9À-ÿ]+|\+", head)
+    for i, t in enumerate(raw):
+        if i >= 2 and (_fold_accents(t) in _MODEL_STOP or (len(t) >= 5 and _PART_NUMBER.fullmatch(t))):
+            raw = raw[:i]
+            break
+    toks = [t for t in raw if _fold_accents(t) not in _PHONE_NOISE and _fold_accents(t) not in _COLOURS]
     b = (brand or "").strip()
     if b and toks and _fold_accents(toks[0]) != _fold_accents(b.split()[0]):
         toks = b.split() + toks
@@ -470,7 +484,7 @@ def model_of(title: str, brand: str | None) -> tuple[str, str, str, str] | None:
         toks = toks[:1] + [t for t in toks[1:] if _fold_accents(t) != first]
     if len(toks) < 2:
         return None
-    key = " ".join("plus" if t == "+" else _fold_accents(t) for t in toks)
+    key = re.sub(r"([a-z]) (\d)", r"\1\2", " ".join("plus" if t == "+" else _fold_accents(t) for t in toks))   # « Fold 7 » = « Fold7 »
     name = " ".join(toks).replace(" +", "+")
     last = caps[-1]
     scr = _SCREEN.search(re.sub(r"\b(\d{1,2}(?:[.,]\d{1,2})?)[- ]?(?:inch|inches|zoll)", r'\1"', title, flags=re.IGNORECASE))
@@ -888,7 +902,15 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             if gifts:
                 urls[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gifts]
             urls[view] += [f"{base}/modele/{slug}" for slug in mindex]
+            urls[view] += duel_urls(base, m, mindex)
     return files, urls
+
+
+def duel_urls(base: str, m: str, models: dict) -> list[str]:
+    """Pages « A ou B ? » (scripts/duels.py, écrites après le catalogue : celles de la veille) dont les deux modèles ont
+    encore une page."""
+    duels = (r2_get_json(f"pages/duels/{m}.json") or {}).get("duels", {})
+    return [f"{base}/comparer/{s}" for s, d in duels.items() if d.get("a") in models and d.get("b") in models]
 
 
 OUTLIER_RATIO = 3
@@ -1179,7 +1201,8 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
                 for sous, g in sm.items():
                     extra[view] += [f"{base}/guide/{ray}/{sous}"] + [f"{base}/guide/{ray}/{sous}/moins-de-{t}" for t in g.get("bands", [])]
             extra[view] += [f"{base}/marque/{b}" for b in bi]
-            extra[view] += [f"{base}/modele/{slug}" for slug in (r2_get_json(f"pages/models/{view}/index.json") or {}).get("models", {})]
+            models = (r2_get_json(f"pages/models/{view}/index.json") or {}).get("models", {})
+            extra[view] += [f"{base}/modele/{slug}" for slug in models] + duel_urls(base, view, models)
             gb = (r2_get_json(f"pages/gifts/{view}.json") or {}).get("bands", {})
             if gb:
                 extra[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gb]
