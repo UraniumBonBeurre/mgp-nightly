@@ -426,12 +426,17 @@ def variant_key(title: str) -> str:
 # Pages « modèle » (03/12) : toutes les versions (stockage, couleur) d'un téléphone, pour les questions posées aux IA et à
 # Google (« prix iPhone 18 Pro », « Galaxy S26 le moins cher »), qui portent sur un modèle et non sur un code-barres.
 MODEL_RAYONS = ("smartphones",)
+# Familles regroupées en pages modèle : rayon → sous-rayon exigé (None : tout le rayon, accessoires écartés par model_of).
+# 04/12 : tablettes ajoutées (iPad Air M4 : 44 versions) ; essayés et écartés : consoles (pas de capacité dans les titres),
+# PC portables (13" et 15", M4 et M5 mélangés), casques, montres, aspirateurs (groupes de 2 à 5 couleurs, peu utiles).
+MODEL_SCOPES = {"smartphones": None, "ordinateurs": "tablettes"}
 MODEL_MIN = 2                      # versions (codes-barres) au moins pour une page
 _CAPACITY = re.compile(r"\b(\d{1,4})\s?(go|gb|to|tb)\b", re.IGNORECASE)
 _SCREEN = re.compile(r"\b\d{1,2}[.,]\d{1,2}\s*(?:\"|”|''|pouces|inch(?:es)?|zoll|pollici|pulgadas)?|\b\d{1,2}\s*(?:\"|”|pouces|inch)", re.IGNORECASE)
 _PHONE_NOISE = {"smartphone", "telephone", "portable", "mobile", "debloque", "unlocked", "double", "dual", "sim", "nano", "esim",
                 "e", "4g", "5g", "lte", "nfc", "oled", "amoled", "android", "handy", "cellulare", "movil", "libre", "telefono",
-                "go", "gb", "ram", "to", "tb", "et", "and", "und", "y"}
+                "go", "gb", "ram", "to", "tb", "et", "and", "und", "y",
+                "puce", "chip", "wifi", "wi", "fi", "cellular", "tablette", "tablet", "tdd", "fdd"}
 _PHONE_EXCLUDE = re.compile(r"\b(coque|etui|housse|protection|protege|verre|film|chargeur|cable|support|adaptateur|stylet|bracelet|"
                         r"ecouteurs?|case|cover|charger|protector|bundle|reconditionn\w*|refurbished|occasion|lot|pack|hulle|"
                         r"schutz|custodia|funda)\b", re.IGNORECASE)
@@ -442,27 +447,35 @@ def _fold_accents(s: str) -> str:
     return "".join(c for c in t if not unicodedata.combining(c))
 
 
-def model_of(title: str, brand: str | None) -> tuple[str, str, str] | None:
-    """(clé, nom affiché, capacité) d'un téléphone : titre coupé avant la capacité de stockage, sans taille d'écran,
-    couleur ni mots techniques (5G, double SIM…) ; « + » et « XL » gardés (« Galaxy S26+ » ≠ « Galaxy S26 »). Marque
-    ajoutée devant si le titre ne la porte pas. None : accessoire, reconditionné, lot, ou pas de capacité."""
+def model_of(title: str, brand: str | None) -> tuple[str, str, str, str] | None:
+    """(clé, nom affiché, capacité, taille d'écran) d'un téléphone ou d'une tablette : titre coupé avant la capacité de
+    stockage, sans taille d'écran, couleur ni mots techniques (5G, double SIM, « Puce »…) ; « + » et « XL » gardés
+    (« Galaxy S26+ » ≠ « Galaxy S26 ») ; marque en tête une seule fois (« Apple iPad Air Puce Apple M4 » → « Apple iPad
+    Air M4 »). None : accessoire, reconditionné, lot, ou pas de capacité."""
     if not title or _PHONE_EXCLUDE.search(_fold_accents(title)):
         return None
     caps = list(_CAPACITY.finditer(title))
     if not caps:
         return None
     head = re.sub(r"[()\[\]/]", " ", title[:caps[0].start()])        # « Phone (4a) Pro » : contenu gardé
+    head = re.sub(r"\b(\d{1,2}(?:[.,]\d{1,2})?)[- ]?(?:inch|inches|in\b|zoll|pollici|pulgadas)", r'\1"', head, flags=re.IGNORECASE)   # « 11-inch »
+    head = re.sub(r"\s\+(\s|$)", " ", head)                                # « Wi-Fi + Cellular » : « + » isolé retiré
     head = _SCREEN.sub(" ", re.sub(r"(\w)\+", r"\1 +", head))
     toks = [t for t in re.findall(r"[A-Za-z0-9À-ÿ]+|\+", head) if _fold_accents(t) not in _PHONE_NOISE and _fold_accents(t) not in _COLOURS]
     b = (brand or "").strip()
     if b and toks and _fold_accents(toks[0]) != _fold_accents(b.split()[0]):
         toks = b.split() + toks
+    if toks:                                                       # marque répétée plus loin (« … Puce Apple M4 »)
+        first = _fold_accents(toks[0])
+        toks = toks[:1] + [t for t in toks[1:] if _fold_accents(t) != first]
     if len(toks) < 2:
         return None
     key = " ".join("plus" if t == "+" else _fold_accents(t) for t in toks)
     name = " ".join(toks).replace(" +", "+")
     last = caps[-1]
-    return key, name, f"{last.group(1)} {last.group(2).upper().replace('GO', 'Go').replace('TO', 'To')}"
+    scr = _SCREEN.search(re.sub(r"\b(\d{1,2}(?:[.,]\d{1,2})?)[- ]?(?:inch|inches|zoll)", r'\1"', title, flags=re.IGNORECASE))
+    screen = re.sub(r"\s*(\"|”|''|pouces|inch(es)?|zoll|pollici|pulgadas)$", "", scr.group(0).strip(), flags=re.IGNORECASE) + '"' if scr else ""
+    return key, name, f"{last.group(1)} {last.group(2).upper().replace('GO', 'Go').replace('TO', 'To')}", screen
 
 
 def guess_rayon(row: dict, prev_rayon: str | None, rules: dict, merchant_key: str | None) -> str:
@@ -814,22 +827,26 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         models = defaultdict(list)
         for k, p in ok.items():
             e = existing.get((m, k)) or {}
-            if (e.get("rayon") or rayon_of.get((m, k))) in MODEL_RAYONS and (mo := model_of(p["row"].get("title"), p["row"].get("brand"))):
-                models[mo[0]].append((k, mo[1], mo[2]))
+            ray = e.get("rayon") or rayon_of.get((m, k))
+            if ray in MODEL_SCOPES and MODEL_SCOPES[ray] in (None, e.get("sous")) and (mo := model_of(p["row"].get("title"), p["row"].get("brand"))):
+                models[mo[0]].append((k, mo[1], mo[2], mo[3], ray))
         mindex, mbuckets = {}, defaultdict(dict)
         for key, members in models.items():
-            if len({k for k, _, _ in members}) < MODEL_MIN:
+            if len({x[0] for x in members}) < MODEL_MIN:
                 continue
-            name = max({nm for _, nm, _ in members}, key=lambda nm: (sum(1 for _, x, _ in members if x == nm), -len(nm)))
+            name = max({x[1] for x in members}, key=lambda nm: (sum(1 for x in members if x[1] == nm), -len(nm)))
             slug = tp.slugify(name)
             if not slug or slug in mindex:
                 continue
-            keys = sorted({k for k, _, _ in members}, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))
-            cap = {k: c for k, _, c in members}
-            variants = [{**item(k), "capacity": cap[k]} for k in keys]
-            mindex[slug] = {"name": name, "n": len(keys), "min": ok[keys[0]]["row"]["min_price"]}
+            keys = sorted({x[0] for x in members}, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))
+            cap = {x[0]: x[2] for x in members}
+            screen = {x[0]: x[3] for x in members}
+            sized = len({v for v in screen.values() if v}) > 1                 # iPad Air 11" et 13" : la taille distingue
+            variants = [{**item(k), "capacity": f"{screen[k]} · {cap[k]}" if sized and screen[k] else cap[k]} for k in keys]
+            ray = members[0][4]
+            mindex[slug] = {"name": name, "n": len(keys), "min": ok[keys[0]]["row"]["min_price"], "rayon": ray}
             mbuckets[hashlib.sha1(slug.encode()).hexdigest()[0]][slug] = {
-                "name": name, "brand": ok[keys[0]]["row"].get("brand"), "n": len(keys), "min": item(keys[0]), "variants": variants,
+                "name": name, "brand": ok[keys[0]]["row"].get("brand"), "rayon": ray, "n": len(keys), "min": item(keys[0]), "variants": variants,
                 "merchants": len({ok[k]["row"].get("best_merchant") for k in keys if ok[k]["row"].get("best_merchant")})}
             for k in keys:
                 prods[k]["doc"].setdefault("r", {}).update({"model_slug": slug, "model_name": name})
