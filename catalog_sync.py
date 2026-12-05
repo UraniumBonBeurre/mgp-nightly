@@ -38,6 +38,7 @@ import track_prices as tp
 from settings import AWIN_API_TOKEN, AWIN_PUBLISHER_ID, R2_ACCESS_KEY_ID, R2_ACCOUNT_ID, R2_BUCKET_NAME, R2_SECRET_ACCESS_KEY
 
 SHARD_HEX = 3                     # 16³ = 4 096 fragments par marché
+RETIRED_DAYS = 60                 # fiche d'un produit en rupture partout : gardée en ligne (worker/src/unavailable.ts)
 HISTORY_MAX = 120                 # changements de prix gardés par offre
 STALE_DAYS = 45                   # flux plus ancien : pas de bon plan
 PERPETUAL_SHARE = 0.8             # boutique « toujours en promo » : pas de bon plan
@@ -923,6 +924,54 @@ def order_new_rows(new: list[dict], value: dict) -> list[dict]:
                                       turn[id(r)], -value.get((r["market"], r["ean"]), 0.0)))
 
 
+RETIRED_OFFER_KEYS = ("id", "m", "n", "a", "p", "op", "c", "f", "h")   # offres sans lien ni description
+
+
+def retired_record(doc: dict, prev: dict, today: str) -> dict | None:
+    """Fiche gardée d'un produit passé en rupture chez toutes les boutiques (05/12) : ce qu'affiche
+    worker/src/unavailable.ts (nom, image, dernières offres et historique, liens modèle et marque ; produits similaires
+    relus au prix du jour par le Worker). Avant, la page renvoyait 404 : 11 fiches où ChatGPT envoyait des visiteurs
+    (Floor One F25 Ace, RTX 5080…, vidées après le Black Friday) avaient disparu en deux semaines. None sans offre."""
+    offers = [{k: o[k] for k in RETIRED_OFFER_KEYS if k in o} for o in doc.get("o") or []]
+    if not offers or not prev.get("slug"):
+        return None
+    r = doc.get("r") or {}
+    return {"z": today, "t": doc.get("t"), "b": doc.get("b"), "i": doc.get("i"), "cat": doc.get("cat"),
+            "slug": prev["slug"], "ry": prev.get("rayon"), "sr": prev.get("sous"), "o": offers[:8],
+            "r": {k: r[k] for k in ("brand_slug", "model_slug", "model_name") if r.get(k)},
+            "s": [s["ean"] for s in doc.get("s") or [] if s.get("ean")][:8]}
+
+
+def merge_retired(old: dict, new: dict, live: set, today: str) -> dict:
+    """Fragment des fiches en rupture : les anciennes restent RETIRED_DAYS jours, sauf produit de nouveau en stock
+    quelque part (live) ; les nouvelles remplacent une fiche plus ancienne du même produit."""
+    cut = (datetime.fromisoformat(today) - timedelta(days=RETIRED_DAYS)).date().isoformat()
+    out = {k: v for k, v in (old or {}).items() if k not in live and (v.get("z") or "") >= cut}
+    out.update(new)
+    return out
+
+
+def write_retired(unavailable: list[tuple[str, str]], existing: dict, live: dict, today: str) -> int:
+    """Produits passés cette nuit en rupture partout (dans l'index, sans aucune offre active) : fiche reprise de leur
+    fragment avant sa réécriture, dans {PREFIX}/retired/{marché}/{fragment}.json.gz (même découpage que les fiches).
+    live : produits en stock par marché. Retourne le nombre de fiches gardées."""
+    from concurrent.futures import ThreadPoolExecutor
+    groups = defaultdict(list)
+    for m, k in unavailable:
+        groups[(m, shard_of(k))].append(k)
+
+    def one(ms: tuple[str, str]) -> int:
+        m, sid = ms
+        docs = r2_get_json(f"{PREFIX}/shards/{m}/{sid}.json.gz") or {}
+        new = {k: rec for k in groups[ms] if (rec := retired_record(docs.get(k) or {}, existing.get((m, k)) or {}, today))}
+        if new:
+            key = f"{PREFIX}/retired/{m}/{sid}.json.gz"
+            r2_put_json(key, merge_retired(r2_get_json(key) or {}, new, live.get(m, set()), today))
+        return len(new)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        return sum(pool.map(one, groups))
+
+
 def duel_urls(base: str, m: str, models: dict) -> list[str]:
     """Pages « A ou B ? » (scripts/duels.py, écrites après le catalogue : celles de la veille) dont les deux modèles ont
     encore une page."""
@@ -1465,6 +1514,7 @@ def main():
             products[market][key] = prod
     total = sum(len(v) for v in products.values())
     print(f"Produits actifs : {total} ({ {m: len(v) for m, v in products.items()} })")
+    in_stock = {m: set(prods) for m, prods in products.items()}       # avant la sélection du catalogue (fiches en rupture)
 
     # Catalogue de taille fixe (CATALOG_MAX) : les produits écartés quittent l'index (liste « gone » plus bas).
     # Boutique affichée (la moins chère) : la première offre pouvait être une offre retirée d'une autre boutique
@@ -1550,7 +1600,10 @@ def main():
     if args.reindex:
         dirty_shards.clear()
     slugs = {mk: v["slug"] for mk, v in existing.items()}
+    # En rupture chez toutes les boutiques (pas écarté par la sélection) : fiche gardée en ligne (lue avant réécriture)
+    unavailable = [(m, k) for (m, k), prev in existing.items() if prev["offers_count"] > 0 and k not in in_stock.get(m, ())]
     if args.dry_run:
+        print(f"[dry-run] produits passés en rupture partout : {len(unavailable)}")
         slugs.update({(r["market"], r["ean"]): r["slug"] for r in rows})
         fd = foreign_deals(products, slugs, ships, ecb_rates() or {"EUR": 1.0, "USD": 1.1, "GBP": 0.85}, today)
         print(f"[dry-run] bons plans de l'étranger : { {m: len(v['items']) for m, v in fd.items()} }")
@@ -1560,6 +1613,11 @@ def main():
         print(f"[dry-run] prix ayant changé : {sum(1 for r in rows_all if r['price_changed_at'])} ; baisses constatées : "
               f"{sum(1 for r in rows_all if r['drop_pct'])} ; au plus bas relevé : {sum(1 for r in rows_all if r['lowest_since'])}")
         return
+    try:
+        print(f"Fiches en rupture gardées en ligne ({RETIRED_DAYS} jours) : {write_retired(unavailable, existing, in_stock, today)}"
+              f" sur {len(unavailable)} produits passés en rupture")
+    except Exception as e:  # noqa: BLE001 — sans elles, ces fiches renvoient 404 comme avant
+        print(f"  ⚠ fiches en rupture non écrites : {str(e)[:150]}")
     slug_of = {mk: v["slug"] for mk, v in existing.items()}
     slug_of.update({(r["market"], r["ean"]): r["slug"] for r in rows})
     embed_page_data(products, existing, slug_of, rayon_of, run_start)
