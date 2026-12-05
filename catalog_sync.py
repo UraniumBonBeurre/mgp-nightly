@@ -906,6 +906,23 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
     return files, urls
 
 
+def order_new_rows(new: list[dict], value: dict) -> list[dict]:
+    """Ordre d'entrée des nouveaux produits dans l'index (NEW_ROWS_MAX par nuit) : comparables d'abord (les plus
+    comparés en tête), puis les produits d'une seule boutique à tour de rôle entre boutiques, les plus intéressants de
+    chacune d'abord (value : product_value). 05/12 : sans ce tour de rôle, l'ordre suivait celui des marchés et le
+    plafond, atteint chaque nuit, laissait SharperImage (États-Unis, 2 639 produits retenus) hors de l'index."""
+    by_shop = defaultdict(list)
+    for r in new:
+        by_shop[(r["market"], r.get("best_merchant"))].append(r)
+    turn = {}
+    for g in by_shop.values():
+        g.sort(key=lambda r: -value.get((r["market"], r["ean"]), 0.0))
+        for i, r in enumerate(g):
+            turn[id(r)] = i
+    return sorted(new, key=lambda r: (0 if (r.get("merchants_count") or 0) >= 2 else 1, -(r.get("merchants_count") or 0),
+                                      turn[id(r)], -value.get((r["market"], r["ean"]), 0.0)))
+
+
 def duel_urls(base: str, m: str, models: dict) -> list[str]:
     """Pages « A ou B ? » (scripts/duels.py, écrites après le catalogue : celles de la veille) dont les deux modèles ont
     encore une page."""
@@ -1566,7 +1583,7 @@ def main():
     new = [r for r in rows if (r["market"], r["ean"]) not in existing]
     changed = [r for r in rows if (r["market"], r["ean"]) in existing]
     if not args.bootstrap:
-        new.sort(key=lambda r: -(r.get("merchants_count") or 0))            # comparables d'abord
+        new = order_new_rows(new, value)                                     # comparables d'abord, puis chaque boutique à tour de rôle
         # baisses d'abord, changements du seul rang d'intérêt en dernier (rattrapés les nuits suivantes)
         changed.sort(key=lambda r: (r["_rank_only"], r.get("drop_pct") is None, -(r.get("merchants_count") or 0)))
         if len(new) > args.new_max or len(changed) > CHANGED_ROWS_MAX:
