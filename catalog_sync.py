@@ -1022,8 +1022,10 @@ def tidy_title(title: str, brand: str | None = None) -> str:
     - références en minuscules (« rh8p12bs », « iks 41ve01 ») → majuscules ;
     - ® et ™ retirés (« DualSense® », « PS5™ ») ; espaces doublés, espace avant une virgule, parenthèses vides ;
     - titre tout en majuscules (« DAMASCUS HAIRMIST ») → mots de 4 lettres ou plus en minuscules (sigles gardés) ;
-    - marque répétée en tête (« Samsung Samsung Galaxy… »)."""
+    - marque répétée en tête (« Samsung Samsung Galaxy… ») ;
+    - étiquettes internes de Rue du Commerce en fin de titre (« #DEFAULT », « #2POURCENT », 06/12)."""
     t = re.sub(r"[™®]", " ", title)
+    t = re.sub(r"\s#(?:DEFAULT|\d+POURCENT)\s*$", "", t)
     t = re.sub(r"\(\s*\)", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r"\s+([,;])", r"\1", t)
@@ -1663,6 +1665,10 @@ def main():
     tp._sb("POST", "feeds?on_conflict=feed_id", feeds_rows, prefer="resolution=merge-duplicates,return=minimal")
     publish_mix(mix_summary, today)
     tp._sb("POST", "rpc/refresh_brand_index", {})
+    try:   # vocabulaire de la recherche (fautes de frappe corrigées sur les mots du catalogue, 06/12)
+        tp._sb("POST", "rpc/refresh_search_words", {})
+    except RuntimeError as e:
+        print(f"  (vocabulaire de la recherche : {str(e)[:120]})")
     if os.environ.get("SKIP_STATS_REFRESH") != "1":      # relevé de nuit : une fois à la fin (jobs/nightly.yml)
         tp._sb("POST", "rpc/refresh_site_stats", {})    # compteurs des pages (rayons, comparés, bons plans)
     try:   # chiffres du tableau de bord /stats (lecture instantanée ; ~30 s de calcul, une fois par nuit)
