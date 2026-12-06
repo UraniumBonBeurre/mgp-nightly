@@ -118,6 +118,19 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
 
+      # Vitrine des rayons (refonte du 06/12) : 3 produits par rayon pour le menu « Rayons » et le filtre des bons plans,
+      # choisis par Gemini Flash Lite (un appel par marché, offre gratuite), choix automatique sinon (scripts/showcase.py)
+      - name: Department showcase
+        id: showcase
+        if: ${{ always() && !inputs.check }}
+        run: python3 scripts/showcase.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
       # Catégories de boutique nouvelles : rayon décidé une fois par Gemini, puis appliqué aux produits
       - name: Classify new store categories (Gemini Flash)
         id: cats
@@ -202,6 +215,7 @@ jobs:
           [ "$S_PROMOS" = failure ] && f="$f, codes promo"
           [ "$S_PINS" = failure ] && f="$f, visuels Pinterest"
           [ "$S_DUELS" = failure ] && f="$f, comparaisons de modèles"
+          [ "$S_SHOWCASE" = failure ] && f="$f, vitrine des rayons"
           if [ "$S_CATALOG" = failure ] || [ -z "$f" ]; then
             msg="🚨 MyGoodPick : le relevé des prix de cette nuit a échoué. Détail : ${RUN_URL}"
           else
@@ -211,6 +225,7 @@ jobs:
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${msg}" > /dev/null
         env:
           S_CATALOG: ${{ steps.catalog.outcome }}
+          S_SHOWCASE: ${{ steps.showcase.outcome }}
           S_SHIPS: ${{ steps.ships.outcome }}
           S_DEMAND: ${{ steps.demand.outcome }}
           S_CATS: ${{ steps.cats.outcome }}
