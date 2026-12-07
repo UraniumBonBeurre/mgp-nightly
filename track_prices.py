@@ -172,6 +172,19 @@ def clean_description(raw: str | None) -> str | None:
 PRICE_MAX = Decimal("500000")
 
 
+# Marques de remplissage des flux (07/12 : « NONE » sur 314 produits fr, « Générique », « Other » : affichées sur les
+# fiches et en page de marque) : pas de marque.
+NO_BRAND = {"none", "na", "n a", "nd", "n d", "null", "nil", "undefined", "unknown", "unbranded", "generic", "generique",
+            "other", "others", "autre", "autres", "divers", "no brand", "nobrand", "sans marque", "not applicable",
+            "does not apply", "brand", "marque", "0", "x"}
+
+
+def clean_brand(raw: str | None) -> str | None:
+    b = unescape_text((raw or "").strip())
+    key = re.sub(r"[^a-z0-9]+", " ", unicodedata.normalize("NFKD", b.lower()).encode("ascii", "ignore").decode()).strip()
+    return None if not key or key in NO_BRAND else b
+
+
 def unescape_text(s: str) -> str:
     """Entités HTML, y compris doublement encodées (« &amp;quot; ») : vues dans 7 000 titres de flux."""
     for _ in range(2):
@@ -254,7 +267,7 @@ def row_to_offer(row: dict, feed: Feed) -> dict | None:
         "awin_mid": feed.awin_mid,
         "ean": ean,
         "name": name[:300],
-        "brand": unescape_text((row.get("brand_name") or "").strip()) or None,
+        "brand": clean_brand(row.get("brand_name")),
         "price": price,
         "old_price": plausible_old_price((o * vat).quantize(Decimal("0.01")) if vat and (o := parse_price(row.get("product_price_old"))) else
                                          parse_price(row.get("product_price_old")), price),
