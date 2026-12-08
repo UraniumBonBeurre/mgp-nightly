@@ -69,6 +69,14 @@ PRICE_ELASTICITY = 0.3                          # conversion × (panier moyen / 
 PRICE_FACTOR = (0.5, 1.5)
 VAT = {"fr": 0.2, "en": 0.2, "uk": 0.2, "de": 0.19, "it": 0.22, "es": 0.21, "us": 0.0}
 MARKET_CURRENCY = {"uk": "GBP", "us": "USD"}
+# Amazon Partenaires (08/12) : pas d'API de rapports ; le propriétaire saisit chaque mois, sur /stats/prevision, les
+# chiffres de son résumé Amazon (dashboard_cache « amazon_manual »). Articles commandés par clic de NOS visiteurs vers
+# Amazon (taux mesuré, donc sans le facteur « qualité × attribution » des boutiques Awin) et gain par article livré.
+AMAZON_KEY = "amazon-fr"
+AMAZON_PRIOR_CLICKS = 10                         # poids (en clics) de l'a priori sur les articles par clic
+AMAZON_PRIOR_CONV = 0.05
+AMAZON_ITEM_EUR = 2.0                            # gain par article tant qu'aucun n'est livré
+AMAZON_APPROVAL = 95.0                           # retours et annulations
 
 
 def traffic_season(d: date) -> float:
@@ -183,6 +191,23 @@ def per_sale(kpi: dict, rate_eur: float) -> tuple[float, float]:
     return conv, epc / conv
 
 
+def amazon_model(entries: dict, clicks_by_month: dict) -> dict | None:
+    """Modèle Amazon d'après les mois saisis à la main : entries {"2026-12": {ordered, shipped, earnings}},
+    clicks_by_month {"2026-12": nos clics vers Amazon}. Articles par clic : loi Beta (a priori 5 % pour 10 clics) ;
+    gain moyen par article livré. None sans saisie."""
+    if not entries:
+        return None
+    o = sum(int(e.get("ordered") or 0) for e in entries.values())
+    sh = sum(int(e.get("shipped") or 0) for e in entries.values())
+    earn = sum(float(e.get("earnings") or 0) for e in entries.values())
+    c = sum(int(clicks_by_month.get(m, 0)) for m in entries)
+    alpha = o + AMAZON_PRIOR_CLICKS * AMAZON_PRIOR_CONV
+    beta = max(c - o, 0) + AMAZON_PRIOR_CLICKS * (1 - AMAZON_PRIOR_CONV)
+    return {"alpha": alpha, "beta": beta, "conv": alpha / (alpha + beta),
+            "per_item": earn / sh if sh else AMAZON_ITEM_EUR, "approval": AMAZON_APPROVAL,
+            "ordered": o, "shipped": sh, "earnings": round(earn, 2), "clicks": c, "months": sorted(entries)}
+
+
 def wpercentile(values: list[float], weights: list[float], q: float) -> float:
     """Percentile pondéré (poids des simulations selon les ventes réellement observées)."""
     pairs = sorted(zip(values, weights))
@@ -232,6 +257,10 @@ def simulate(inputs: dict, start: date, sims: int = SIMS, horizon: int = HORIZON
     premier jour seulement pour les heures restantes (les clics déjà faits aujourd'hui sont dans pending)."""
     rng = random.Random(seed)
     mix, sale = inputs["mix"], inputs["sale"]
+    # Amazon (saisie manuelle) : part des clics qui vont vers Amazon, les autres vers les boutiques Awin et Rakuten
+    amz = inputs.get("amazon")
+    a_share = amz["share"] if amz else 0.0
+    a_seas0 = amz.get("season_ref", 1.0) if amz else 1.0
     weights = {m: mix[m] * sale[m][0] for m in mix}             # ventes par clic, par boutique
     conv_per_click = sum(weights.values())
     ms = list(weights)
@@ -277,8 +306,11 @@ def simulate(inputs: dict, start: date, sims: int = SIMS, horizon: int = HORIZON
     for t in range(horizon):
         for k, p in enumerate(LAG):
             if t + k < horizon:
-                c_lam[t + k] += c_sess[t] * ctr_mean * conv_per_click * p
+                c_lam[t + k] += c_sess[t] * ctr_mean * (1 - a_share) * conv_per_click * p
     c_sales = [(c_lam[t] * seas[t] + pend[t]) * TRACKING_MID for t in range(horizon)]
+    c_amz = [c_sess[t] * ctr_mean * a_share * (amz["conv"] if amz else 0.0) * seas[t] / a_seas0 for t in range(horizon)]
+    a_item = amz["per_item"] if amz else 0.0
+    a_appr = (amz["approval"] if amz else 100.0) / 100
     daily = [[0.0] * sims for _ in range(horizon)]
     validated = [[0.0] * sims for _ in range(horizon)]
     sales_out = [[0] * sims for _ in range(horizon)]
@@ -294,25 +326,32 @@ def simulate(inputs: dict, start: date, sims: int = SIMS, horizon: int = HORIZON
         effs.append(eff)
         ctr = rng.betavariate(1 + inputs["clicks14"], 1 + max(0, inputs["sessions14"] - inputs["clicks14"]))
         sess = [v * f for v, f in zip(sessions_path(inputs["s0"], g0, tau, horizon), tseas)]
+        conv_a = rng.betavariate(amz["alpha"], amz["beta"]) if amz else 0.0
         lam_conv = [0.0] * (horizon + len(LAG))
         first = None
         for t in range(horizon):
             c = poisson(sess[t] * ctr, rng)
             for k, p in enumerate(LAG):                          # achats répartis sur les jours suivant le clic
                 if t + k < horizon:
-                    lam_conv[t + k] += c * conv_per_click * eff * p
-            rate[t][s] = (lam_conv[t] * seas[t] + pend[t] * eff) * per_sale_eur
+                    lam_conv[t + k] += c * (1 - a_share) * conv_per_click * eff * p
+            lam_a = c * a_share * conv_a * seas[t] / a_seas0              # Amazon : achat le jour du clic (cookie 24 h)
+            rate[t][s] = (lam_conv[t] * seas[t] + pend[t] * eff) * per_sale_eur + lam_a * a_item
             n = poisson(lam_conv[t] * seas[t] + pend[t] * eff, rng)
-            sales_out[t][s] = n
+            n_a = poisson(lam_a, rng) if amz else 0
+            sales_out[t][s] = n + n_a
             tot = val = 0.0
             for _ in range(n):
                 m = draw_merchant()
                 v = commission(m)
                 tot += v
                 val += v * inputs["approval"].get(m, DEFAULT_KPI["approval_pct"]) / 100
+            for _ in range(n_a):
+                v = rng.lognormvariate(math.log(a_item) - SALE_SIGMA ** 2 / 2, SALE_SIGMA)
+                tot += v
+                val += v * a_appr
             daily[t][s] = tot
             validated[t][s] = val
-            if n and first is None:
+            if (n or n_a) and first is None:
                 first = t
         first_sale.append(first)
     exposure, observed_sales = inputs.get("observed", (0.0, 0))
@@ -326,12 +365,13 @@ def simulate(inputs: dict, start: date, sims: int = SIMS, horizon: int = HORIZON
         for s in range(sims):
             cum[s] += daily[t][s]
             cum_val[s] += validated[t][s]
-        c_cum += c_sales[t] * per_sale_eur
+        rev = c_sales[t] * per_sale_eur + c_amz[t] * a_item
+        c_cum += rev
         out_days.append({
             "day": days[t].isoformat(),
             "sessions": round(c_sess[t], 1), "clicks": round(c_sess[t] * ctr_mean, 1),       # scénario central
-            "sales": round(c_sales[t], 3), "revenue": round(c_sales[t] * per_sale_eur, 2),
-            "validated": round(c_sales[t] * per_sale_eur * approval_avg, 2), "cum": round(c_cum, 2),
+            "sales": round(c_sales[t] + c_amz[t], 3), "revenue": round(rev, 2),
+            "validated": round(c_sales[t] * per_sale_eur * approval_avg + c_amz[t] * a_item * a_appr, 2), "cum": round(c_cum, 2),
             **{f"cum_p{int(q * 100)}": round(wpercentile(cum, w, q), 2) for q in (0.1, 0.25, 0.5, 0.75, 0.9)},
             "val_p50": round(wpercentile(cum_val, w, 0.5), 2),
             **{f"rate_p{int(q * 100)}": round(wpercentile(rate[t], w, q), 2) for q in (0.1, 0.25, 0.5, 0.75, 0.9)},
@@ -498,14 +538,33 @@ def main():
     # Apprentissage : ventes attendues des clics passés (s'ils achetaient comme la moyenne Awin) vs ventes observées
     exposure = 0.0
     for mk, days_ in clicks_by_merchant.items():
+        if mk == AMAZON_KEY:                                      # ventes Amazon hors de conversions : modèle à part
+            continue
         mid = mid_of.get(mk)
         conv_m = sale[mid][0] if mid in sale else DEFAULT_KPI["conversion_rate"] / 100
         for d, _, _ in days_:
             age = (today - date.fromisoformat(d)).days
             exposure += conv_m * min(1.0, sum(LAG[:age + 1]))
     observed_sales = sum(1 for c in conv if c.get("status") != "declined")
+    # Amazon : mois saisis à la main sur /stats/prevision (Worker), nos clics vers Amazon pendant ces mois
+    rows = sb("GET", "dashboard_cache?select=value&key=eq.amazon_manual") or []
+    entries = ((rows[0].get("value") or {}).get("months") or {}) if rows else {}
+    amazon = None
+    if entries:
+        by_month = defaultdict(int)
+        for r in paged(f"site_events?select=ts&excluded=is.false&type=eq.outbound&merchant_key=eq.{AMAZON_KEY}&ts=gte.{min(entries)}-01"):
+            by_month[r["ts"][:7]] += 1
+        amazon = amazon_model(entries, by_month)
+        a_days = [d for d, _, _ in clicks_by_merchant.get(AMAZON_KEY, [])]
+        if amazon and a_days:
+            start = max(min(a_days), (today - timedelta(days=14)).isoformat())     # depuis l'arrivée du lien Amazon (03/12)
+            all_clicks = sum(1 for v in clicks_by_merchant.values() for d, _, _ in v if d >= start)
+            amazon["share"] = sum(1 for d in a_days if d >= start) / max(1, all_clicks)
+            amazon["season_ref"] = season(today)                                # articles par clic mesurés en cette saison
+        else:
+            amazon = None
     inputs = {"s0": s0, "growth": growth, "growth_se": growth_se, "clicks14": clicks14, "sessions14": sessions14,
-              "mix": mix, "sale": sale, "approval": approval, "pending": pending, "observed": (exposure, observed_sales)}
+              "mix": mix, "sale": sale, "approval": approval, "pending": pending, "observed": (exposure, observed_sales), "amazon": amazon}
     t0 = time.monotonic()
     res = simulate(inputs, today - timedelta(days=1), sims=args.sims, day0_left=1 - elapsed)   # premier jour : aujourd'hui, heures restantes
     actual = defaultdict(float)
@@ -542,6 +601,9 @@ def main():
             "products_clicked": sum(a["clicks"] for a in adjust.values()),
             "price_factor_avg": round(sum(a["price_factor"] * a["clicks"] for a in adjust.values()) / max(1, sum(a["clicks"] for a in adjust.values())), 2),
             "traffic_season": True,
+            "amazon": {"share": round(amazon["share"], 3), "conv_pct": round(amazon["conv"] * 100, 1), "per_item_eur": round(amazon["per_item"], 2),
+                       "ordered": amazon["ordered"], "shipped": amazon["shipped"], "earnings": amazon["earnings"],
+                       "clicks": amazon["clicks"], "months": amazon["months"]} if amazon else None,
             "top_merchants": [{"name": names[m] or str(m), "share": round(mix[m], 3), "conv_pct": round(sale[m][0] * 100, 2),
                                "per_sale_eur": round(sale[m][1], 2), "approval": approval[m], **adjust.get(m, {})}
                               for m in sorted(mix, key=lambda m: -mix[m])[:8]],
