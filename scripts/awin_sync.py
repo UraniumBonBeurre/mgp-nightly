@@ -60,11 +60,26 @@ def click_event_id(ref: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def bought_of(t: dict) -> str | None:
+    """Produits achetés (10/12), comme boughtOf de worker/src/sales.ts : panier transmis par la boutique, sinon rayon de
+    commission lisible (« Informatique »), jamais un code (« NON_ADH_SON_HIFI », « Default », « FIXE »)."""
+    items = [(f"{p['quantity']} × " if (p.get("quantity") or 1) > 1 else "") + p["productName"].strip()
+             for p in (t.get("basketProducts") or []) if (p.get("productName") or "").strip()]
+    if items:
+        return " ; ".join(items)[:500]
+    groups = []
+    for p in t.get("transactionParts") or []:
+        n = (p.get("commissionGroupName") or "").strip()
+        if (p.get("amount") or 0) > 0 and re.search(r"[a-zà-ÿ]", n) and not re.fullmatch(r"(?i)default|fixe?", n) and n not in groups:
+            groups.append(n)
+    return f"rayon « {', '.join(groups)} » (détail non transmis par la boutique)" if groups else None
+
+
 def sync_transactions(today: date) -> int:
     rows = []
     for start, end in ((today - timedelta(days=35), today - timedelta(days=5)), (today - timedelta(days=4), today)):
         txs = awin(f"/publishers/{AWIN_PUBLISHER_ID}/transactions/?startDate={start}T00:00:00"
-                   f"&endDate={end}T23:59:59&timezone=UTC&dateType=transaction")
+                   f"&endDate={end}T23:59:59&timezone=UTC&dateType=transaction&showBasketProducts=true")
         for t in txs or []:
             ref = (t.get("clickRefs") or {}).get("clickRef") or t.get("clickRef")
             rows.append({
@@ -78,6 +93,7 @@ def sync_transactions(today: date) -> int:
                 "status": t.get("commissionStatus"),
                 "click_ref": ref,
                 "click_event_id": click_event_id(ref),
+                "products": bought_of(t),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
     # Awin n'envoie pas toujours le nom du marchand avec la transaction (vente Fnac du 30/11) : repris des clics Awin
