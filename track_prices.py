@@ -93,7 +93,7 @@ DESCRIPTION_MAX = 200
 
 FEED_COLUMNS = (
     "aw_product_id,product_name,brand_name,ean,product_GTIN,search_price,product_price_old,currency,"
-    "in_stock,merchant_category,category_name,merchant_deep_link,merchant_image_url,aw_image_url,description"
+    "in_stock,merchant_category,category_name,merchant_deep_link,merchant_image_url,aw_image_url,description,delivery_cost"
 )
 SITE = "https://mygoodpick.net"
 INDEXNOW_KEY = "e2f569046b3da5ad02dbfbd17528d111"  # public : servi à {SITE}/{clé}.txt
@@ -126,6 +126,16 @@ def parse_price(raw: str | None) -> Decimal | None:
     except InvalidOperation:
         return None
     return p if p > 0 else None
+
+
+def parse_shipping(raw: str | None) -> Decimal | None:
+    """Frais de port du flux (colonne delivery_cost, 10/12) : 0 = livraison offerte ; None si absents ou illisibles.
+    Affichés sur la fiche et exigés par Google pour les fiches CSS (frais de l'offre en tête, s'ils ne sont pas nuls)."""
+    try:
+        s = Decimal((raw or "").strip().replace(",", "."))
+    except InvalidOperation:
+        return None
+    return s.quantize(Decimal("0.01")) if s.is_finite() and 0 <= s < PRICE_MAX else None
 
 
 def plausible_old_price(old: Decimal | None, price: Decimal) -> Decimal | None:
@@ -258,6 +268,9 @@ def row_to_offer(row: dict, feed: Feed) -> dict | None:
     aw_id = (row.get("aw_product_id") or "").strip()
     if not (ean and price and name and url and aw_id):
         return None
+    ship = parse_shipping(row.get("delivery_cost"))
+    if ship and vat:
+        ship = (ship * vat).quantize(Decimal("0.01"))
     return {
         "feed_id": feed.feed_id,
         "aw_product_id": aw_id,
@@ -278,6 +291,7 @@ def row_to_offer(row: dict, feed: Feed) -> dict | None:
         "image_url": clean_image(row.get("merchant_image_url")) or clean_image(row.get("aw_image_url")),
         "merchant_category": category or None,
         "description": clean_description(row.get("description")),
+        "shipping": ship,
     }
 
 
@@ -483,7 +497,7 @@ def fetch_existing(feed_id: int) -> dict[str, dict]:
 def upsert_offers(offers: list[dict], now: str, price_changed: bool) -> list[dict]:
     returned = []
     for i in range(0, len(offers), BATCH):
-        payload = [{**o, "removed_at": None, "updated_at": now,
+        payload = [{**{k: v for k, v in o.items() if k != "shipping"}, "removed_at": None, "updated_at": now,   # pas de colonne en base
                     **({"price_changed_at": now} if price_changed else {})}
                    for o in offers[i:i + BATCH]]
         returned += _sb("POST", "offers?on_conflict=feed_id,aw_product_id&select=id,price",

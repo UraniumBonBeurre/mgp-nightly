@@ -365,8 +365,9 @@ def update_state(state: dict, incoming: dict, today: str) -> tuple[dict, set]:
         hist = list(cur["h"]) if cur else []
         if not hist or hist[-1][1] != p:
             hist.append([today, p])
-        entry = {"k": o["ean"], "p": p, "o": op, "s": o["in_stock"], "c": o["condition"], "h": hist[-HISTORY_MAX:], "x": None}
-        if cur is None or (cur["p"], cur["o"], cur["s"], cur["c"], cur["k"], cur.get("x")) != (p, op, o["in_stock"], o["condition"], o["ean"], None):
+        sh = num(o.get("shipping"))           # frais de port (10/12) : un changement réécrit aussi la fiche
+        entry = {"k": o["ean"], "p": p, "o": op, "s": o["in_stock"], "c": o["condition"], "sh": sh, "h": hist[-HISTORY_MAX:], "x": None}
+        if cur is None or (cur["p"], cur["o"], cur["s"], cur["c"], cur["k"], cur.get("x"), cur.get("sh")) != (p, op, o["in_stock"], o["condition"], o["ean"], None, sh):
             touched.add(o["ean"])
             if cur and cur["k"] != o["ean"]:
                 touched.add(cur["k"])
@@ -1133,7 +1134,8 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
         "k": key, "t": title, "b": best["b"], "i": best["i"], "cat": best["cat"],
         "d": next((o["d"] for o in sorted(active, key=lambda o: (bool(o.get("ext")), o["p"])) if o.get("d")), None),
         "o": [{"id": f"{o['m']}-{o['c'][0]}", "m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "op": o["o"],
-               "c": o["c"], "u": o["u"], "f": o["f"], "h": o["h"]} for o in sorted(active, key=lambda o: o["p"])],
+               "c": o["c"], "u": o["u"], "f": o["f"], "h": o["h"], **({"sh": o["sh"]} if o.get("sh") is not None else {})}
+              for o in sorted(active, key=lambda o: o["p"])],
     }
     return {"row": row, "doc": doc}
 
@@ -1158,6 +1160,7 @@ def offers_from_doc(doc: dict, merchant_key: str, condition: str) -> list[dict]:
     # Mêmes filtres qu'à l'import (track_prices.row_to_offer) : les fiches anciennes peuvent contenir des prix
     # « bidon » et des titres encodés (offres de PCHUB reprises pendant la protection d'un flux effondré).
     return [{"m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "o": o["op"], "s": True, "c": o["c"], "h": o["h"],
+             **({"sh": o["sh"]} if o.get("sh") is not None else {}),
              "x": None, "u": o["u"], "f": o["f"], "t": tp.unescape_text(doc["t"] or ""),
              "b": tp.unescape_text(doc["b"]) if doc.get("b") else doc.get("b"), "i": doc["i"], "cat": doc["cat"],
              "d": doc.get("d")}
@@ -1476,6 +1479,8 @@ def main():
                         "u": url, "f": feed.last_imported, "t": name, "b": o["brand"], **({"tc": True} if cut else {}),
                         "i": o["image_url"], "cat": o["merchant_category"], "d": o["description"],
                         **({"ext": True} if m != feed.market else {}),
+                        # Frais de port : seulement sur le marché du flux (ceux d'une boutique étrangère valent pour son pays)
+                        **({"sh": st["sh"]} if st.get("sh") is not None and m == feed.market else {}),
                     })
             feeds_rows.append({"feed_id": feed.feed_id, "merchant_key": feed.merchant_key,
                                "merchant_name": feed.merchant_name or feed.merchant_key, "awin_mid": feed.awin_mid,
