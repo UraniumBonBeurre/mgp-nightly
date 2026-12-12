@@ -1098,11 +1098,17 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
     ni prix barré ni bon plan : le prix barré d'un reconditionné est celui du neuf)."""
     active = [o for o in offers if o["s"] and not o["x"]]
     # Même boutique, même état, deux flux (gammes qui se recoupent) : une seule offre, la moins chère.
-    active = list({(o["m"], o["c"]): o for o in sorted(active, key=lambda o: o["p"], reverse=True)}.values())
-    new = sorted((o for o in active if o["c"] == "new"), key=lambda o: (o["p"], o["m"]))
+    # Historique et alertes hors port. À prix égal, privilégier la livraison
+    # la moins chère renseignée, y compris entre deux flux du même marchand.
+    def base_order(o):
+        shipping = o.get("sh")
+        return o["p"], shipping if shipping is not None and shipping >= 0 else float("inf"), o["m"]
+
+    active = list({(o["m"], o["c"]): o for o in sorted(active, key=base_order, reverse=True)}.values())
+    new = sorted((o for o in active if o["c"] == "new"), key=base_order)
     refurb_only = not new
     if refurb_only:
-        new = sorted((o for o in active if o["c"] == "refurbished"), key=lambda o: (o["p"], o["m"]))
+        new = sorted((o for o in active if o["c"] == "refurbished"), key=base_order)
     if not new:
         return None
     # Offre aberrante (plus de OUTLIER_RATIO fois la moins chère) : en général un code EAN partagé par deux
@@ -1252,14 +1258,35 @@ def _xml(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def sitemap_subcategories(base: str, rows: list[dict]) -> list[str]:
+    """Même seuil et règle de canonique que worker/src/rayon.ts."""
+    totals = defaultdict(int)
+    out = []
+    for r in rows:
+        if r.get("sous_rayon"):
+            totals[r["rayon"]] += r["products"]
+    for r in rows:
+        sub, rayon = r.get("sous_rayon"), r["rayon"]
+        if (not re.fullmatch(r"[a-z0-9-]{2,40}", sub or "") or rayon == "autres"
+                or r["products"] < 24 or r["products"] >= .9 * totals[rayon]):
+            continue
+        out.append(f"{base}/rayon/{rayon}/{sub}")
+    return out
+
+
+def sitemap_body(urls: list[tuple[str, str | None]]) -> bytes:
+    entries = []
+    for url, changed in urls:
+        stamp = f"<lastmod>{changed}</lastmod>" if changed else ""
+        entries.append(f"<url><loc>{_xml(url)}</loc>{stamp}</url>")
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(entries) + "</urlset>").encode()
+
+
 def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
-    """Sitemap écrit dans R2 en fin de relevé et servi par le Worker (/sitemap.xml = index, /sitemaps/{vue}.xml).
-    Généré à la demande par Netlify, il dépassait le délai de 30 s (504 le 21/11) dès que la copie en cache
-    expirait, et chaque essai coûtait des crédits. Mêmes pages que src/app/sitemap.ts (repli si R2 est vide) :
-    accueil, bons plans, liste des fiches, baisses, codes promo, rayons ayant des fiches comparées, fiches
-    comparant au moins deux enseignes (moins de 50 000 adresses par fichier)."""
+    """R2 : publier les fichiers par vue puis, en dernier, leur index."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    counts = {}
+    counts, names = {}, []
     if extra is None:                  # --sitemaps-only : pages éditoriales d'après les index écrits dans R2
         extra = defaultdict(list)
         for view in SITEMAP_VIEWS:
@@ -1279,36 +1306,35 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
                 extra[view] += [f"{base}/idees-cadeaux"] + [f"{base}/idees-cadeaux/moins-de-{t}" for t in gb]
     for view in SITEMAP_VIEWS:
         base = f"{SITE}/{view}"
-        urls = [(base, now, "1.0"), (f"{base}/bons-plans", now, "0.9"), (f"{base}/prix", now, "0.6"),
-                (f"{base}/baisses-de-prix", now, "0.9"), (f"{base}/codes-promo", now, "0.8"),
-                (f"{base}/bons-plans-etranger", now, "0.5")]                      # pages du Worker (22/11)
-        if now < "2026-12-02":
-            urls.append((f"{base}/black-friday", now, "0.9"))
-        urls += [(u, now, "0.8") for u in (extra or {}).get(view, [])]          # guides, marques, prix les plus bas (28/11)
+        # Une URL du sitemap doit être canonique, indexable et répondre sans redirection.
+        urls = [(base, None), (f"{base}/bons-plans", None), (f"{base}/codes-promo", None),
+                (f"{base}/bons-plans-etranger", None)]
+        urls += [(u, None) for u in (extra or {}).get(view, [])]
         for r in tp._sb("POST", "rpc/rayon_counts", {"p_market": view}) or []:
-            if (r.get("compared") or 0) > 0 and r["slug"] != "autres":
-                urls.append((f"{base}/rayon/{r['slug']}", now, "0.8"))
-        # Sous-rayons d'au moins 12 produits (pages /rayon/{rayon}/{sous-rayon}, 21/11)
-        for r in tp._sb("GET", f"sous_rayon_stats?select=rayon,sous_rayon&market=eq.{view}&products=gte.12") or []:
-            urls.append((f"{base}/rayon/{r['rayon']}/{r['sous_rayon']}", now, "0.7"))
+            if (r.get("compared") or 0) > 0 and (r.get("products") or 0) >= 24 and r["slug"] != "autres":
+                urls.append((f"{base}/rayon/{r['slug']}", None))
+        subs = tp._sb("GET", f"sous_rayon_stats?select=rayon,sous_rayon,products&market=eq.{view}") or []
+        urls.extend((url, None) for url in sitemap_subcategories(base, subs))
         last = ""
         while True:
-            rows = tp._sb("GET", f"products_ean?select=ean,slug,updated_at&market=eq.{view}&merchants_count=gte.2"
+            rows = tp._sb("GET", f"products_ean?select=ean,slug,updated_at&market=eq.{view}&merchants_count=gte.2&offers_count=gt.0"
                                  f"&ean=gt.{last}&order=ean&limit=1000") or []
             urls += [(f"{base}/prix/{(r['slug'] + '-') if r['slug'] else ''}{r['ean']}",
-                      (r["updated_at"] or now)[:19] + "Z" if "T" in (r["updated_at"] or "") else now, "0.7") for r in rows]
+                      (r["updated_at"] or "")[:10] or None) for r in rows]
             if len(rows) < 1000:
                 break
             last = rows[-1]["ean"]
-        urls = urls[:50_000]
-        body = ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-                + "".join(f"<url><loc>{_xml(u)}</loc><lastmod>{m}</lastmod><changefreq>daily</changefreq><priority>{p}</priority></url>\n"
-                          for u, m, p in urls) + "</urlset>\n")
-        s3.put_object(Bucket=R2_BUCKET_NAME, Key=f"{SITEMAP_PREFIX}/{view}.xml", Body=body.encode(),
-                      ContentType="application/xml; charset=utf-8", CacheControl="public, max-age=3600")
-        counts[view] = len(urls)
+        unique = list(dict(urls).items())
+        for part, offset in enumerate(range(0, len(unique), 50_000), 1):
+            name = view if part == 1 else f"{view}-{part}"
+            chunk = unique[offset:offset + 50_000]
+            body = sitemap_body(chunk)
+            s3.put_object(Bucket=R2_BUCKET_NAME, Key=f"{SITEMAP_PREFIX}/{name}.xml", Body=body,
+                          ContentType="application/xml; charset=utf-8", CacheControl="public, max-age=3600")
+            names.append(name)
+        counts[view] = len(unique)
     index = ('<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-             + "".join(f"<sitemap><loc>{SITE}/{SITEMAP_PREFIX}/{v}.xml</loc><lastmod>{now}</lastmod></sitemap>\n" for v in SITEMAP_VIEWS)
+             + "".join(f"<sitemap><loc>{SITE}/{SITEMAP_PREFIX}/{v}.xml</loc><lastmod>{now}</lastmod></sitemap>\n" for v in names)
              + "</sitemapindex>\n")
     s3.put_object(Bucket=R2_BUCKET_NAME, Key=f"{SITEMAP_PREFIX}/index.xml", Body=index.encode(),
                   ContentType="application/xml; charset=utf-8", CacheControl="public, max-age=3600")

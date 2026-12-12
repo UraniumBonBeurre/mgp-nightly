@@ -5,8 +5,8 @@ scripts/forecast.py — Prévision des revenus d'affiliation, jour par jour (Mon
 
 Chaque nuit (après la synchronisation des ventes Awin), simule SIMS trajectoires des HORIZON prochains jours (6 mois) :
 
-  visites/jour   = niveau actuel × croissance qui ralentit. Taux initial : moyenne pondérée (par la précision)
-                   de la pente des visites (10 jours) et de celle des affichages Google (21 jours, plus stable) ;
+  visites/jour   = niveau actuel × croissance qui ralentit. Taux initial estimé sur les visites des dix
+                   derniers jours complets. La pente des impressions Google reste informative. Taux
                    amorti avec une constante de temps tirée au sort (un site neuf ne double pas indéfiniment)
   clics/jour     ~ Poisson(visites × taux de clic)          taux de clic : loi Beta d'après les 14 derniers jours
   ventes/jour    ~ Poisson(clics × Σ part_boutique × conversion_boutique × saison)
@@ -416,8 +416,36 @@ def paged(path: str) -> list[dict]:
         offset += 1000
 
 
-def daily_series(since: str) -> tuple[list[dict], dict]:
-    rows = paged(f"site_events?select=ts,type,session_id,merchant_key,market,ean&excluded=is.false&ts=gte.{since}&type=in.(pageview,outbound)")
+def attribution(rows: list[dict], today: date) -> dict:
+    """Fenêtre UTC fixe. Même estimation humaine que stats_overview.
+    Un clic sans vue dans cette fenêtre peut aussi venir d'un autre canal."""
+    from collections import Counter
+    start, end = (today - timedelta(days=14)).isoformat(), today.isoformat()
+    first, pages, clicks = {}, Counter(), Counter()
+    for r in rows:
+        if not start <= r["ts"][:10] < end:
+            continue
+        sid = r.get("session_id")
+        if r["type"] == "outbound":
+            clicks[sid] += 1
+        elif r["type"] == "pageview" and sid:
+            pages[sid] += 1
+            if sid not in first or r["ts"] < first[sid]["ts"]:
+                first[sid] = r
+
+    def group(r):
+        return r["ts"][:16], r.get("country"), r.get("path")
+
+    groups = Counter(group(r) for r in first.values())
+    human = {sid for sid, r in first.items() if groups[group(r)] < 3
+             and (pages[sid] >= 2 or (r.get("source") or "direct") != "direct")}
+    return {"start": start, "through": (today - timedelta(days=1)).isoformat(),
+            "sessions": len(human), "clicked": len(human.intersection(clicks)),
+            "clicks": sum(clicks.values()), "unlinked": sum(n for sid, n in clicks.items() if sid not in first)}
+
+
+def daily_series(since: str, today: date) -> tuple[list[dict], dict, dict]:
+    rows = paged(f"site_events?select=ts,type,session_id,merchant_key,market,ean,source,path,country&excluded=is.false&ts=gte.{since}&type=in.(pageview,outbound)")
     by = defaultdict(lambda: {"s": set(), "c": 0})
     clicks_by_merchant = defaultdict(list)
     for r in rows:
@@ -428,7 +456,7 @@ def daily_series(since: str) -> tuple[list[dict], dict]:
             by[d]["c"] += 1
             if r.get("merchant_key"):
                 clicks_by_merchant[r["merchant_key"]].append((d, r.get("market"), r.get("ean")))
-    return [{"day": d, "sessions": len(v["s"]), "clicks": v["c"]} for d, v in sorted(by.items())], clicks_by_merchant
+    return [{"day": d, "sessions": len(v["s"]), "clicks": v["c"]} for d, v in sorted(by.items())], clicks_by_merchant, attribution(rows, today)
 
 
 def main():
@@ -439,7 +467,7 @@ def main():
     from track_prices import ecb_rates   # noqa: E402 — même source de cours que les bons plans de l'étranger
     today = datetime.now(timezone.utc).date()
     since = (today - timedelta(days=40)).isoformat()
-    series, clicks_by_merchant = daily_series(since)
+    series, clicks_by_merchant, tracking14 = daily_series(since, today)
     complete = [r for r in series if r["day"] < today.isoformat()]          # jour en cours incomplet : écarté
     if len(complete) < 3:
         sys.exit("pas assez d'historique (3 jours complets au moins)")
@@ -447,7 +475,7 @@ def main():
     g_visits = fit_growth(last10)
     gsc = sb("GET", f"gsc_daily?select=day,impressions&day=gte.{(today - timedelta(days=24)).isoformat()}&order=day") or []
     g_google = fit_growth([float(r["impressions"] or 0) for r in gsc][-21:])
-    growth, growth_se = combine([g_visits, g_google])
+    growth, growth_se = g_visits
     now = datetime.now(timezone.utc)
     elapsed = (now - datetime(now.year, now.month, now.day, tzinfo=timezone.utc)).total_seconds() / 86400
     today_sessions = next((r["sessions"] for r in series if r["day"] == today.isoformat()), 0)
@@ -590,6 +618,7 @@ def main():
         "sales_done": len(sb("GET", "conversions?select=transaction_id&status=neq.declined&limit=100000") or []),
         "assumptions": {
             "sessions_now": round(s0, 1), "sessions_avg3": round(avg3, 1), "sessions_today": today_sessions, "day_elapsed": round(elapsed, 2), "growth_per_day": round(growth, 3), "growth_se": round(growth_se, 3),
+            "attribution14": tracking14,
             "growth_visits": round(g_visits[0], 3), "growth_google": round(g_google[0], 3),
             "tau_median_days": TAU_MEDIAN, "click_rate": round((clicks14 + 1) / (sessions14 + 2), 3),
             "clicks14": clicks14, "sessions14": sessions14, "conv_per_click": round(res["conv_per_click"], 4),
