@@ -183,8 +183,10 @@ def decathlon_row(r: dict) -> dict | None:
     category = r["merchant_category"]
     if _DECATHLON_SKIP.search(f"{title} | {category}"):
         return None
-    if title.isupper():                                  # « CHAUSSURES TREKKING CUIR - MT500 » → « Chaussures trekking cuir - MT500 »
-        title = " ".join(w if re.search(r"\d", w) or w.strip("(),.-/") in _KEEP_UPPER else w.lower() for w in title.split())
+    letters = [c for c in title if c.isalpha()]
+    if sum(c.isupper() for c in letters) > 0.6 * len(letters):   # « CHAUSSURES TREKKING CUIR - MT500 noir » → « Chaussures trekking cuir - MT500 noir »
+        title = " ".join(w.lower() if w.isupper() and not re.search(r"\d", w) and w.strip("(),.-/") not in _KEEP_UPPER else w
+                         for w in title.split())
         title = _DECATHLON_BRAND.sub(lambda m: _BRAND_NAME[m.group(1).lower()], title[:1].upper() + title[1:])
     m = _DECATHLON_BRAND.search(title)
     brand = _BRAND_NAME[m.group(1).lower()] if m else next((b for b in _DECATHLON_HOUSE if b.lower() == category.lower()), "")
