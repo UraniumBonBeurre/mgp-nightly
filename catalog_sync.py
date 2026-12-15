@@ -186,7 +186,7 @@ EXISTING_BONUS = 1.15             # produit déjà dans l'index : gardé à vale
 # invisibles, dont le Galaxy S24) : fiche à part, mention dans le titre (cartes, recherche, Google).
 REFURB_LABEL = {"fr": "reconditionné", "uk": "refurbished", "us": "refurbished", "de": "generalüberholt",
                 "it": "ricondizionato", "es": "reacondicionado"}
-_REFURB_WORD = re.compile(r"reconditionn|refurbish|generalüberholt|ricondizionat|reacondicionad|\boccasion\b", re.IGNORECASE)
+_REFURB_WORD = re.compile(r"reconditionn|refurbish|generalüberholt|ricondizionat|reacondicionad|\boccasion\b|seconde vie", re.IGNORECASE)
 # Pays de livraison (table merchant_ships, scripts/ship_zones.py, 22/11). Une boutique en euros est aussi affichée
 # sur les autres marchés en euros qu'elle livre (A) ; une boutique d'une autre devise qui livre un pays n'entre pas
 # dans ses comparaisons (prix en dollars ou en livres, douane possible) mais dans la page « bons plans livrés
@@ -499,10 +499,12 @@ def guess_rayon(row: dict, prev_rayon: str | None, rules: dict, merchant_key: st
     (category_rayons, scripts/classify_categories.py), sinon les mots-clés de la catégorie, sinon le rayon par défaut
     de la boutique, sinon « autres » (classé ensuite par Gemini, scripts/classify_rayons.py). Pas de règles sur le
     titre : trop d'erreurs (« Coquelicot » → téléphones par « coque », « Video Game Vixen Costume » → TV).
-    Catégorie jugée trop vague par Gemini (« autres ») : pas de mots-clés, le titre décidera (classify_rayons.py)."""
+    Catégorie jugée trop vague par Gemini (« autres ») : pas de mots-clés, le titre décidera (classify_rayons.py).
+    Decathlon : catégories commerciales (rakuten.py), même traitement."""
     by_cat = rules["category"].get(row.get("category") or "")
+    vague = by_cat or (row.get("category") or "").startswith(rakuten.DECATHLON_PREFIX)
     return prev_rayon or (by_cat if by_cat and by_cat != "autres" else None) or \
-        (None if by_cat else rayon_for(row.get("category"), rules["cat"])) or \
+        (None if vague else rayon_for(row.get("category"), rules["cat"])) or \
         rules["merchant"].get(merchant_key or "", "autres")
 
 

@@ -4,8 +4,8 @@ rakuten.py — Annonceurs Rakuten Advertising dans le relevé de nuit (01/12, pr
 Chaque partenariat Rakuten actif dont l'annonceur publie un catalogue devient un flux comme ceux d'Awin :
   - identifiants décalés de RK_BASE (feed_id = awin_mid = RK_BASE + mid Rakuten) : aucune collision avec Awin,
     et le Worker reconnaît une offre Rakuten à son identifiant (worker/src/rakuten.ts, redirection /go/) ;
-  - produits lus par l'API Product Search (100 par page, 5 000 résultats au plus par requête : au-delà, seconde
-    lecture en ordre inverse), convertis en lignes aux noms de colonnes Awin (track_prices.row_to_offer) ;
+  - produits lus par l'API Product Search (100 par page, 5 000 résultats au plus par requête : au-delà, autres
+    lectures en ordre inverse puis par prix, SORTS), convertis en lignes aux noms de colonnes Awin (track_prices.row_to_offer) ;
   - clé boutique suffixée « -rk » (une marque présente sur les deux réseaux reste deux boutiques distinctes).
 Accès : RAKUTEN_CLIENT_ID, RAKUTEN_CLIENT_SECRET, RAKUTEN_SID (.env.local, secrets GitHub). Bibliothèque standard.
 Ventes : relevées toutes les 15 minutes par le Worker (worker/src/rakuten.ts).
@@ -14,6 +14,7 @@ Ventes : relevées toutes les 15 minutes par le Worker (worker/src/rakuten.ts).
 import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -27,6 +28,36 @@ PAGE = 100
 MAX_RESULTS = 5000
 # Réseaux Rakuten → langue demandée (marché fixé ensuite par la devise, track_prices.partner_market)
 NETWORK_LANG = {1: "en", 3: "en", 5: "fr", 7: "fr", 9: "de", 41: "en"}
+# Lectures successives d'un catalogue de plus de 5 000 produits. Les plus chers en deuxième (15/12, Decathlon : 20 843
+# produits ; par nom seulement, la moitié des articles à plus de 100 € manquaient) : ~15 000 produits lus en 2 minutes.
+SORTS = (("productname", "asc"), ("retailprice", "dsc"), ("productname", "dsc"), ("retailprice", "asc"))
+
+# Decathlon (15/12). Ses catégories sont des sélections commerciales (« Homme », « Nouveautés », « Pièces détachées »)
+# dont le nom désigne autre chose dans une autre boutique : préfixées, elles ne servent que d'indice au classement par
+# titre (scripts/classify_sous_titles.py).
+DECATHLON = 44806
+DECATHLON_PREFIX = "Decathlon > "
+NAMES = {DECATHLON: "Decathlon"}                         # nom affiché, au lieu de « Decathlon National »
+# Pièces de SAV (« SAV CARPOVER-500 BOUCHONS HAUT ET BAS ELT 6 ») et munitions (interdites par les règles de Google Shopping)
+_DECATHLON_SKIP = re.compile(
+    r"\bSAV\b|pi[eè]ces? d[ée]tach|\bcalibre\s?\d|\bautres calibres\b|\bmunitions?\b|long rifle|\b22 ?lr\b"
+    r"|cartouches? (de chasse|ball.?trap|sans plomb)|balles? (de )?(chasse|carabine)"
+    r"|\bballes? .*\b(win(chester)?|norma|rws|geco|sako|brenneke|sauvestre|grains|grs)\b", re.IGNORECASE)
+# Le flux ne donne pas la marque : lue dans le titre, sinon dans la catégorie si elle porte le nom d'une marque maison.
+_DECATHLON_HOUSE = ("Quechua", "Domyos", "Kipsta", "Btwin", "B'Twin", "Rockrider", "Van Rysel", "Triban", "Elops", "Kiprun",
+                    "Kalenji", "Evadict", "Nabaiji", "Wedze", "Wedz'e", "Forclaz", "Simond", "Tribord", "Itiwit", "Subea",
+                    "Olaian", "Caperlan", "Solognac", "Fouganza", "Inesis", "Artengo", "Kuikma", "Perfly", "Pongori",
+                    "Tarmak", "Allsix", "Atorka", "Offload", "Kimjaly", "Nyamba", "Corength", "Outshock", "Geologic",
+                    "Canaveral", "Oxelo", "Aptonia", "Dreamscape", "Starever", "Riverside")
+_DECATHLON_OTHERS = ("Adidas", "Puma", "Nike", "Asics", "Brooks", "Hoka", "New Balance", "Saucony", "Salomon", "Garmin",
+                     "Polar", "Suunto", "Coros", "Head", "Wilson", "Babolat", "Yonex", "Tecnifibre", "Dunlop", "Rossignol",
+                     "Atomic", "Fischer", "Columbia", "Millet", "Lafuma", "Merrell", "Skechers", "Speedo", "Arena",
+                     "Beuchat", "Cressi", "Aqualung", "Titleist", "Callaway", "TaylorMade", "Srixon", "Shimano", "SRAM",
+                     "Continental", "Michelin", "Schwalbe", "Hutchinson", "Amazfit", "Under Armour", "Reebok", "Umbro",
+                     "Spalding", "Molten", "Mikasa", "Wahoo", "Bowflex", "Everlast", "Camelbak", "Petzl", "Osprey")
+_DECATHLON_BRAND = re.compile(r"(?<![\w'])(" + "|".join(map(re.escape, _DECATHLON_HOUSE + _DECATHLON_OTHERS)) + r")(?![\w'])", re.IGNORECASE)
+_BRAND_NAME = {b.lower(): b for b in _DECATHLON_HOUSE + _DECATHLON_OTHERS} | {"b'twin": "Btwin", "wedz'e": "Wedze"}
+_KEEP_UPPER = {"VTT", "VTC", "BMX", "GPS", "LED", "USB", "PVC", "SUP", "EVA", "UV", "XS", "XL", "XXL", "NBA", "PSG", "BCD"}
 
 _lock = threading.Lock()
 _token: tuple[str, float] | None = None
@@ -96,7 +127,7 @@ def _read_partners() -> list[dict]:
             det = json.loads(_get(f"/v2/advertisers/{int(adv['id'])}")).get("advertiser") or {}
             if not (det.get("features") or {}).get("product_feed"):
                 continue
-            out.append({"mid": int(adv["id"]), "name": (adv.get("name") or det.get("name") or "").strip(),
+            out.append({"mid": int(adv["id"]), "name": NAMES.get(int(adv["id"])) or (adv.get("name") or det.get("name") or "").strip(),
                         "lang": NETWORK_LANG.get(int(adv.get("network") or 1), "en"), "domains": domains_of(det.get("url"))})
         if len(rows) < 200:
             return out
@@ -146,6 +177,20 @@ def item_to_row(it: ET.Element) -> dict:
     }
 
 
+def decathlon_row(r: dict) -> dict | None:
+    """Ligne Decathlon prête pour le catalogue ; None : pièce de SAV ou munition."""
+    title = re.sub(r"[\u200b-\u200f\ufeff]", "", r["product_name"]).replace("İ", "I").replace("ı", "i").strip(' "')   # « GARMİN »
+    category = r["merchant_category"]
+    if _DECATHLON_SKIP.search(f"{title} | {category}"):
+        return None
+    if title.isupper():                                  # « CHAUSSURES TREKKING CUIR - MT500 » → « Chaussures trekking cuir - MT500 »
+        title = " ".join(w if re.search(r"\d", w) or w.strip("(),.-/") in _KEEP_UPPER else w.lower() for w in title.split())
+        title = _DECATHLON_BRAND.sub(lambda m: _BRAND_NAME[m.group(1).lower()], title[:1].upper() + title[1:])
+    m = _DECATHLON_BRAND.search(title)
+    brand = _BRAND_NAME[m.group(1).lower()] if m else next((b for b in _DECATHLON_HOUSE if b.lower() == category.lower()), "")
+    return {**r, "product_name": title, "brand_name": brand, "merchant_category": f"{DECATHLON_PREFIX}{category}"}
+
+
 def rows(mid: int) -> list[dict]:
     """Catalogue d'un annonceur (lu une fois par relevé : EAN, devise et offres le réutilisent)."""
     with _lock:
@@ -153,9 +198,9 @@ def rows(mid: int) -> list[dict]:
             return _rows[mid]
     seen: dict[str, dict] = {}
     total = None
-    for sort in ("asc", "dsc"):
+    for key, way in SORTS:
         for page in range(1, MAX_RESULTS // PAGE + 1):
-            q = urllib.parse.urlencode({"mid": mid, "max": PAGE, "pagenumber": page, "sort": "productname", "sorttype": sort})
+            q = urllib.parse.urlencode({"mid": mid, "max": PAGE, "pagenumber": page, "sort": key, "sorttype": way})
             root = ET.fromstring(_get(f"/productsearch/1.0?{q}"))
             total = int(root.findtext("TotalMatches") or 0)
             items = root.findall("item")
@@ -168,6 +213,8 @@ def rows(mid: int) -> list[dict]:
         if (total or 0) <= MAX_RESULTS or len(seen) >= (total or 0):
             break
     out = list(seen.values())
+    if mid == DECATHLON:
+        out = [x for r in out if (x := decathlon_row(r))]
     with _lock:
         _rows[mid] = out
     return out

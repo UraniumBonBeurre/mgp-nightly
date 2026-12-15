@@ -36,11 +36,19 @@ def options() -> dict[str, str]:
 
 def classify(batch: list[dict], opts: dict[str, str]) -> dict[int, str]:
     listing = "\n".join(f"- {code}: {label}" for code, label in opts.items())
-    lines = "\n".join(f"{i}\t{p['title'][:140]}" for i, p in enumerate(batch))
+    # Decathlon (15/12) : « [Decathlon: Vélos Urbains] » après le titre, sélection de la boutique donnée comme indice
+    lines = "\n".join(f"{i}\t{p['title'][:140]}" + (f" [Decathlon: {c[12:72]}]" if (c := p.get("category") or "").startswith("Decathlon > ") else "")
+                      for i, p in enumerate(batch))
     return ask_gemini(
         "Each line is a product (id<TAB>title) from a price comparison site. Choose its ONE department/sub-department"
         f" from the list. Answer '{NONE}' when the title is too vague or nothing fits; a wrong answer is worse than"
-        f" '{NONE}'. Rugby shirts and fishing lures are sport, not computers or home decor.\n"
+        f" '{NONE}'. Rugby shirts and fishing lures are sport, not computers or home decor."
+        " Sports gear, clothing and shoes go to the sub-department of the sport they are made for (running shoes →"
+        " sport/running-trail, ski jacket → sport/glisse-sports-hiver, bike helmet → sport/accessoires-velo);"
+        " sport/vetements-chaussures-sport only when no specific sport is clear. '[Decathlon: …]' after a title means it"
+        " comes from a sports store, with the name of a store selection as a hint: choose a sport sub-department, even for"
+        " clothing, shoes, bags and bottles, unless the product is clearly something else (connected watch, headphones,"
+        " food supplement, pet food).\n"
         f"Options:\n{listing}\nProducts:\n{lines}",
         list(opts) + [NONE], MODELS)
 
