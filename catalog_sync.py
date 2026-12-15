@@ -56,7 +56,7 @@ CHANGED_ROWS_MAX = 40_000         # lignes existantes modifiées par relevé ; l
 # Taille du catalogue (18/11, base pleine à 446 Mo pour 276 000 produits, ≈ 1,55 Ko chacun) : nombre de produits
 # fixe, quel que soit le nombre de programmes rejoints. Les comparables d'abord, puis le reste partagé à parts
 # égales entre les boutiques (select_catalog) : chaque nouveau programme réduit un peu la part des plus grosses.
-CATALOG_MAX = 240_000
+CATALOG_MAX = 248_000             # 240 000 jusqu'au 15/12 ; + 8 000 pour Decathlon (SHOP_FLOORS), sans retirer d'autres produits
 COMPARABLE_MAX = 150_000
 SHOP_MAX = 25_000                 # par boutique et par marché, comparables compris (≈ 10 % ; 10 000 jusqu'au 25/11 bloquait Darty)
 # Répartition du reste du catalogue (25/11) : chaque boutique garde ses SHOP_FLOOR meilleurs produits (variété des
@@ -64,6 +64,9 @@ SHOP_MAX = 25_000                 # par boutique et par marché, comparables com
 # confondues. Avant : parts égales par boutique et tirage au hasard dans chacune (343 PC portables sur 363 de Rue du
 # Commerce absents, 8 472 paires de chaussettes présentes).
 SHOP_FLOOR = 300
+# Planchers particuliers (nom affiché de la boutique). Decathlon, 15/12 : au plancher commun, 684 produits gardés, les plus
+# chers (prix médian 450 €), presque rien en yoga, natation ou boxe ; à 8 000, tout ce qui dépasse environ 15 €.
+SHOP_FLOORS = {"Decathlon": 8_000}
 # Plancher par rayon et par marché (25/11) : chaque type de produit reste trouvable (matelas, jouets avant Noël…), même
 # quand la demande mesurée penche vers le high-tech : 20 % des produits candidats du rayon, entre 500 et 2 000 (tous
 # s'il y en a moins), les plus intéressants d'abord. Sans lui, les jouets passaient de 912 à 539 produits en France.
@@ -564,7 +567,7 @@ def select_catalog(products: dict, owner: dict, existing, budget: int = CATALOG_
        distincts apparaissaient en dizaines de fiches identiques (Kuishi, 18/11 ; 34 000 lignes en double).
        La variante gardée est la plus comparée, puis la mieux classée.
     1. Comparables (≥ 2 boutiques), les plus comparés d'abord, jusqu'à comparable_max.
-    2. Produits d'une seule boutique : les `floor` meilleurs de chaque boutique (variété), puis le plancher de chaque
+    2. Produits d'une seule boutique : les `floor` meilleurs de chaque boutique (variété ; SHOP_FLOORS), puis le plancher de chaque
        rayon (rayon_of, RAYON_FLOOR_*), puis le reste du budget aux plus rentables toutes boutiques confondues (value : product_value, × EXISTING_BONUS s'il est déjà dans
        l'index). Sans value (tests) : prix, ÷ 5 sans photo.
     pinned : (marché, clé) gardés d'office s'ils sont encore vendus (fiches vues, montrées par Google, lues par une IA :
@@ -619,7 +622,7 @@ def select_catalog(products: dict, owner: dict, existing, budget: int = CATALOG_
     for s, g in groups.items():
         g = [mk for mk in g if mk not in kept]
         g.sort(key=rank)
-        n = min(floor, len(g), max(0, shop_max - per_shop[s]), max(0, budget - len(kept)))
+        n = min(SHOP_FLOORS.get(s[1], floor), len(g), max(0, shop_max - per_shop[s]), max(0, budget - len(kept)))
         kept.update(g[:n])
         per_shop[s] += n
         rest.extend((rank(mk), s, mk) for mk in g[n:])
