@@ -1,0 +1,34 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# live.yml — Offres de Darty, Fnac et Rue du Commerce revues en journée (scripts/live_offers.py, ~2 min)
+#
+# Dépôt public mgp-nightly (minutes illimitées), copié depuis le dépôt privé par sync_jobs.yml : ne pas modifier ici.
+# Lancé toutes les 3 heures en journée par le Worker Cloudflare (worker/src/cron.ts), jamais pendant le relevé de nuit.
+# ══════════════════════════════════════════════════════════════════════════════
+
+name: "Live offers"
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: live-offers
+  cancel-in-progress: true
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install boto3 (R2)
+        run: pip install --quiet boto3
+      - name: Live offers
+        run: python3 scripts/live_offers.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          AWIN_PRODUCTDATA_KEY: ${{ secrets.AWIN_PRODUCTDATA_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
