@@ -1179,6 +1179,36 @@ def offers_from_doc(doc: dict, merchant_key: str, condition: str) -> list[dict]:
             and not tp.is_adult(doc["t"] or "", doc.get("cat"), doc.get("b"))]
 
 
+FAILED_SHARE_MAX = 0.05          # au-delà, panne générale : le relevé est signalé en échec
+FAILED_DAYS = (3, 14)            # dernière lecture il y a 3 à 14 jours : signalé aussi (ses prix vieillissent) ; plus ancien : flux non retenu
+SECOND_TRY_WAIT = 30
+
+
+def second_try(fn, feed):
+    """Panne passagère d'un flux (16/12 : deux sur 324, relus sans problème ensuite) : un nouvel essai après une pause."""
+    try:
+        return fn(feed)
+    except Exception as e:
+        print(f"  (flux {feed.feed_id} : {type(e).__name__} {str(e)[:120]} ; nouvel essai)")
+        time.sleep(SECOND_TRY_WAIT)
+        return fn(feed)
+
+
+def feeds_alert(failed: list, total: int, late: set) -> bool:
+    """Relevé à signaler en échec : panne générale, grande boutique (track_prices.PERIMETER), ou boutique illisible depuis
+    plusieurs jours (late, voir FAILED_DAYS). Une petite boutique manquée un soir garde simplement ses prix de la veille."""
+    return len(failed) > FAILED_SHARE_MAX * total or any(not f.synthetic_ok or f.feed_id in late for f in failed)
+
+
+def late_feeds(failed: list) -> set:
+    if not failed:
+        return set()
+    now = datetime.now(timezone.utc)
+    to, since = ((now - timedelta(days=d)).date().isoformat() for d in FAILED_DAYS)
+    return {r["feed_id"] for r in tp._sb("GET", f"feeds?select=feed_id&updated_at=gte.{since}&updated_at=lt.{to}"
+                                                f"&feed_id=in.({','.join(str(f.feed_id) for f in failed)})")}
+
+
 def carry_over(failed: list, offers_by_key: dict, existing: dict) -> int:
     """Flux en échec (réseau, Awin) : leurs offres de la veille sont reprises des fragments R2, pour qu'une
     panne passagère ne retire ni les produits de l'index ni leurs offres des fragments réécrits."""
@@ -1405,7 +1435,7 @@ def main():
     print(f"Relevé {today} — {len(feeds)} flux")
     offers_by_key: dict[tuple[str, str], list[dict]] = defaultdict(list)
     touched: set[tuple[str, str]] = set()
-    feeds_rows, ok = [], True
+    feeds_rows, reasons = [], []
     failed, guarded, pending_states = [], [], []     # états écrits en dernier : un arrêt en cours de route ne perd aucun changement
 
     from concurrent.futures import ThreadPoolExecutor
@@ -1413,17 +1443,17 @@ def main():
     # Partenaires : marché (devise + langue) puis un seul flux par boutique et par marché.
     def resolve(feed):
         try:
-            return tp.resolve_partner(feed)
+            return second_try(tp.resolve_partner, feed)
         except Exception as e:     # devise illisible : traité comme un flux en échec (offres de la veille gardées)
             print(f"  ✗ flux {feed.feed_id} (devise) : {str(e)[:200]}")
             failed.append(feed)
+            reasons.append(f"{feed.merchant_name or feed.merchant_key} ({type(e).__name__} {str(e)[:80]})")
             return None
     partners = [f for f in feeds if f.synthetic_ok]
     with ThreadPoolExecutor(max_workers=8) as rp:
         resolved = [f for f in rp.map(resolve, partners) if f]
     chosen = tp.select_partner_feeds(resolved)
     feeds = [f for f in feeds if not f.synthetic_ok] + chosen
-    ok = not failed
     print(f"Partenaires : {len(partners)} flux, {len(resolved)} dans un marché, {len(chosen)} retenus "
           f"(une langue par boutique et par marché)")
     ships = load_ships()
@@ -1459,7 +1489,7 @@ def main():
         return feed, tp.download_feed(feed, wanted, keep), prev
 
     pool = ThreadPoolExecutor(max_workers=4)
-    futures = [(f, pool.submit(fetch, f)) for f in feeds]
+    futures = [(f, pool.submit(second_try, fetch, f)) for f in feeds]
     for orig, fut in futures:          # traités dans l'ordre du périmètre, au fil des téléchargements
         try:
             got = fut.result()
@@ -1522,7 +1552,7 @@ def main():
         except Exception as e:  # un flux en échec n'empêche pas les autres
             print(f"  ✗ flux {orig.feed_id} : {str(e)[:200]}")
             failed.append(orig)
-            ok = False
+            reasons.append(f"{orig.merchant_name or orig.merchant_key} ({type(e).__name__} {str(e)[:80]})")
     pool.shutdown()
 
     if link_fixes:
@@ -1530,7 +1560,7 @@ def main():
     existing = fetch_existing_index()
     if failed or guarded:
         print(f"Flux en échec : {len(failed)}, anormalement petits : {len(guarded)} ; offres de la veille reprises : "
-              f"{carry_over(failed + guarded, offers_by_key, existing)}")
+              f"{carry_over(failed + guarded, offers_by_key, existing)} ; {', '.join(reasons[:10])}")
 
     # Boutiques « toujours en promo » (> 80 % des offres avec prix barré) : pas de bon plan.
     share = defaultdict(lambda: [0, 0])
@@ -1733,7 +1763,7 @@ def main():
         print(f"Sitemap (R2) : {write_sitemaps(extra_urls)}")
     except Exception as e:  # noqa: BLE001 — le sitemap de la veille reste en place
         print(f"  ⚠ sitemap non écrit : {str(e)[:150]}")
-    sys.exit(0 if ok else 1)
+    sys.exit(1 if feeds_alert(failed, len(feeds), late_feeds(failed)) else 0)
 
 
 def load_ships() -> dict[int, set]:

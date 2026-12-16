@@ -82,6 +82,7 @@ EUR_LANG_MARKET = {"fr": "fr", "de": "de", "it": "it", "es": "es", "en": "fr"}  
 # Plafonds par flux (limite 500 Mo de Supabase). Marché américain prioritaire (demande de l'utilisateur).
 PARTNER_CAP = {"us": 5000, "uk": 5000, "fr": 3000, "de": 3000, "it": 5000, "es": 5000}   # + tous les produits comparables (OVERLAP_CAP)
 ALIEXPRESS_CAP = 3000
+DECATHLON_CAP = 9000                         # 16/12 : ≈ 8 300 produits distincts, pour les 8 000 places de catalog_sync.SHOP_FLOORS
 MAX_FEED_AGE_DAYS = 180                      # flux que la boutique n'a pas mis à jour depuis 180 jours : ignoré (revient
                                              # seul s'il est rafraîchi). 21/11 : 160 flux figés depuis mai = 85 749
                                              # produits (36 % du catalogue), 42 prix changés en 5 jours, 2 comparés.
@@ -603,7 +604,8 @@ def resolve_partner(feed: Feed) -> Feed | None:
     market = partner_market(currency, feed.language)
     if not market:
         return None
-    cap = ALIEXPRESS_CAP if feed.awin_mid == 26009 else PARTNER_CAP[market]
+    own = {26009: ALIEXPRESS_CAP, rakuten.RK_BASE + rakuten.DECATHLON: DECATHLON_CAP}
+    cap = own.get(feed.awin_mid, PARTNER_CAP[market])
     return Feed(**{**feed.__dict__, "market": market, "currency": currency, "cap": cap})
 
 

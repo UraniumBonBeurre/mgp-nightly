@@ -80,7 +80,9 @@ jobs:
       - name: Sync catalogue (all partner feeds)
         id: catalog
         if: ${{ always() && !inputs.check }}
-        run: python3 catalog_sync.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        run: |
+          python3 catalog_sync.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+          grep "Flux en échec" out.log || true        # flux manqués ce soir (prix de la veille gardés) : catalog_sync.feeds_alert
         env:
           AWIN_PRODUCTDATA_KEY: ${{ secrets.AWIN_PRODUCTDATA_KEY }}
           AWIN_API_TOKEN: ${{ secrets.AWIN_API_TOKEN }}               # programmes rejoints et actifs
@@ -217,7 +219,7 @@ jobs:
           [ "$S_DUELS" = failure ] && f="$f, comparaisons de modèles"
           [ "$S_SHOWCASE" = failure ] && f="$f, vitrine des rayons"
           if [ "$S_CATALOG" = failure ] || [ -z "$f" ]; then
-            msg="🚨 MyGoodPick : le relevé des prix de cette nuit a échoué. Détail : ${RUN_URL}"
+            msg="🚨 MyGoodPick : le relevé des prix de cette nuit a échoué ou est incomplet. Détail : ${RUN_URL}"
           else
             msg="⚠️ MyGoodPick : relevé des prix réussi, mais une étape annexe a échoué (${f#, }). Le site est à jour. Détail : ${RUN_URL}"
           fi
