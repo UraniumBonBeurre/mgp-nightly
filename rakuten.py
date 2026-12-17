@@ -38,6 +38,9 @@ SORTS = (("productname", "asc"), ("retailprice", "dsc"), ("productname", "dsc"),
 DECATHLON = 44806
 DECATHLON_PREFIX = "Decathlon > "
 NAMES = {DECATHLON: "Decathlon"}                         # nom affiché, au lieu de « Decathlon National »
+# Acceptés mais tenus hors du catalogue. Sam's Club (17/12) : son contrat interdit son nom dans les adresses, les
+# métadonnées et le code des pages, ses produits dans les e-mails, l'alcool ; prix réservés aux membres.
+SKIP_MIDS = {38733}
 # Pièces de SAV (« SAV CARPOVER-500 BOUCHONS HAUT ET BAS ELT 6 ») et munitions (interdites par les règles de Google Shopping)
 _DECATHLON_SKIP = re.compile(
     r"\bSAV\b|pi[eè]ces? d[ée]tach|\bcalibre\s?\d|\bautres calibres\b|\bmunitions?\b|long rifle|\b22 ?lr\b"
@@ -122,7 +125,7 @@ def _read_partners() -> list[dict]:
         rows = d.get("partnerships") or []
         for p in rows:
             adv = p.get("advertiser") or {}
-            if (p.get("status") or "").lower() != "active" or not adv.get("id"):
+            if (p.get("status") or "").lower() != "active" or not adv.get("id") or int(adv["id"]) in SKIP_MIDS:
                 continue
             det = json.loads(_get(f"/v2/advertisers/{int(adv['id'])}")).get("advertiser") or {}
             if not (det.get("features") or {}).get("product_feed"):
