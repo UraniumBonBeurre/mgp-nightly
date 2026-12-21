@@ -7,7 +7,8 @@ jour. Le 16/12 au soir, 12 fiches sur les 128 consultées dans la semaine avaien
 chère depuis le matin (iPad mini : neuf à 759,99 € affiché, plus que du reconditionné à 889,99 € chez Darty).
 
 Relit leurs 4 flux (track_prices.PERIMETER), compare à l'état du matin (R2 catalog/state) et écrit les seules différences
-dans catalog/live/fr.json.gz : { at, o: { EAN: { "darty-fr-n": null (épuisée) | {p, op, sh, u si l'offre a changé} } } }. La fiche les applique
+dans catalog/live/fr.json.gz : { at, m: [boutiques dont tous les flux ont été relus], o: { EAN: { "darty-fr-n": null (épuisée)
+| {p, op, sh, u si l'offre a changé} } } }. La fiche les applique et date de cette relecture les prix des boutiques relues
 (worker/src/live.ts). Ni base ni historique touchés : le relevé de nuit suivant repart de ses propres données.
 
     python3 scripts/live_offers.py             # relit et écrit
@@ -59,18 +60,20 @@ def main():
     args = ap.parse_args()
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     offers: dict[str, dict] = {}
+    read = {f.merchant_key for f in tp.PERIMETER}
     for feed in tp.PERIMETER:
         found = changes(feed.merchant_key, cs.r2_get_json(f"{cs.PREFIX}/state/{feed.feed_id}.json.gz") or {}, tp.download_feed(feed))
         label = f"{feed.merchant_name} ({feed.condition})"
         if found is None:
             print(f"{label} : flux incomplet, ignoré")
+            read.discard(feed.merchant_key)
             continue
         for ean, o in found.items():
             offers.setdefault(ean, {}).update(o)
         gone = sum(v is None for o in found.values() for v in o.values())
         print(f"{label} : {gone} épuisées, {len(found) - gone} au prix ou au lien changé")
     if not args.dry_run:
-        cs.r2_put_json(KEY, {"at": at, "o": offers}, cache_seconds=0)
+        cs.r2_put_json(KEY, {"at": at, "m": sorted(read), "o": offers}, cache_seconds=0)
     print(f"{len(offers)} produits{' (rien écrit)' if args.dry_run else ' écrits'}")
 
 
