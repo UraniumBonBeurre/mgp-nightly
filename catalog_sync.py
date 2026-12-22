@@ -1528,7 +1528,7 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
     comparaisons et rayons de toutes les vues ; il est aussi annoncé dans robots.txt (worker/src/api.ts). Perdues parmi 116 000
     fiches et sans date, ces pages avaient été lues 3 fois par Google en 24 jours, contre 32 000 lectures de fiches."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    counts, names, pages = {}, ["pages"], {}
+    counts, names, pages = {}, ["pages"], {f"{SITE}/": now[:10]}       # racine : page des six pays (worker/src/world.ts)
     if extra is None:                  # --sitemaps-only : pages éditoriales d'après les index écrits dans R2
         extra = defaultdict(list)
         for view in SITEMAP_VIEWS:

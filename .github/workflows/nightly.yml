@@ -220,10 +220,10 @@ jobs:
       - name: Warm up main pages
         if: ${{ always() && !inputs.check }}
         run: |
-          for v in fr en uk us de it es; do for p in "" /bons-plans; do
-            curl -s -o /dev/null --max-time 60 -w "%{http_code} $v$p\n" -A "Mozilla/5.0 (compatible; MyGoodPick-Watchdog)" -b mgp_owner=1 "https://mygoodpick.net/$v$p" || true
+          for p in "" {fr,en,uk,us,de,it,es}{,/bons-plans}; do
+            curl -s -o /dev/null --max-time 60 -w "%{http_code} /$p\n" -A "Mozilla/5.0 (compatible; MyGoodPick-Watchdog)" -b mgp_owner=1 "https://mygoodpick.net/$p" || true
             sleep 1
-          done; done
+          done
 
       - name: Alert on failure (Telegram)
         if: failure()
