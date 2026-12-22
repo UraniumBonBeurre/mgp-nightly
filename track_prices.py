@@ -570,8 +570,10 @@ def mark_removed(ids: list[int], now: str):
         _sb("PATCH", f"offers?id=in.({chunk})", {"removed_at": now, "updated_at": now}, prefer="return=minimal")
 
 
-def notify_indexnow(since_iso: str) -> None:
-    """Signale à IndexNow (Bing…) les fiches indexables modifiées depuis since_iso. Jamais bloquant."""
+def notify_indexnow(since_iso: str, pages: dict | None = None) -> None:
+    """Signale à IndexNow (Bing…) les fiches indexables modifiées depuis since_iso et, par marché, les guides, marques, modèles
+    et comparaisons refaits par le relevé (pages ; jamais signalés avant le 22/12, or ChatGPT a ouvert 61 fois nos 118 guides en un mois).
+    Jamais bloquant."""
     try:
         # Tous les marchés indexés (le 18/11, seules les fiches françaises étaient signalées). Même chemin « prix ».
         urls = []
@@ -585,7 +587,7 @@ def notify_indexnow(since_iso: str) -> None:
                     break
                 last = rows[-1]["ean"]
             if found:
-                urls += [f"{SITE}/{m}", f"{SITE}/{m}/bons-plans", f"{SITE}/{m}/baisses-de-prix", *found]
+                urls += [f"{SITE}/{m}", f"{SITE}/{m}/bons-plans", *(u for u in (pages or {}).get(m, []) if "/moins-de-" not in u), *found]
         if not urls:
             print("IndexNow : aucune fiche modifiée")
             return

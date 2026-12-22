@@ -77,16 +77,19 @@ VAT = 1.2                         # commission calculée sur le prix hors taxes 
 DEFAULT_PCT = 4.0                 # taux inconnu (boutique sans grille de commission lue)
 VALUE_PRICE_CAP = 3000            # au-delà, le prix n'augmente plus la valeur (achats rares)
 # Ordre d'affichage (rang mix) : prix moins déterminant (plafond 1 500 €, puissance 0,5) et produits vendus par
-# plusieurs boutiques devant (+30 % par boutique) : le 25/11, avec le score de sélection, l'iPhone 18 Pro 2 To à
-# 3 129 € passait avant l'iPhone 17 que les gens cherchent.
+# plusieurs boutiques devant : le 25/11, avec le score de sélection, l'iPhone 18 Pro 2 To à 3 129 € passait avant
+# l'iPhone 17 que les gens cherchent. Valeur × nombre de boutiques (5 au plus) depuis le 22/12, + 30 % par boutique
+# avant : ChatGPT ouvre 13 fois plus une fiche à 2 boutiques qu'une fiche seule, 37 fois plus à 3.
 DISPLAY_PRICE_CAP = 1200
 # Variété de l'ordre d'affichage (25/11, retours d'utilisateurs simulés : 48 Apple sur 48 en tête des ordinateurs,
 # 20 Samsung d'affilée, que des aspirateurs) : dans un rayon, chaque produit de plus d'une même marque, d'un même modèle
-# (couleurs) ou d'un même sous-rayon vaut un peu moins pour l'ordre.
-BRAND_DECAY, FAMILY_DECAY, SOUS_DECAY, SHOP_DECAY = 0.88, 0.5, 0.985, 0.9
+# (couleurs) ou d'un même sous-rayon vaut un peu moins pour l'ordre. Pénalité 1 / (1 + pas × place), qui s'adoucit : la
+# précédente (0,88 ** place…) s'annulait dès la 50e place, 72 % des produits français étaient rangés au hasard (22/12).
+BRAND_STEP, FAMILY_STEP, SOUS_STEP, SHOP_STEP = 0.3, 1.0, 0.02, 0.2
+RANK_SLACK = 2 * 262144           # rang réécrit dans l'index seulement s'il bouge de plus de 2 paliers (environ 25 %)
 FOREIGN_TITLE_FACTOR = 0.4        # boutique dont la plupart des titres sont dans une autre langue que celle du marché
 JUNK_TITLE_FACTOR = 0.1           # titre technique (« product_1652424798 ») ou d'un seul mot
-EXPENSIVE_RATIO = 2.5             # au-delà de 2,5 × le prix habituel du rayon : recule (racine du rapport)
+EXPENSIVE_RATIO = 2.5             # au-delà de 2,5 × le prix habituel du rayon, sans ses accessoires : recule (racine du rapport)
 # Mots qui trahissent la langue d'un titre (minuscules, accents gardés) ; uk et us : anglais.
 LANG_MARKERS = {
     "de": re.compile(r"\b(und|mit|für|fur|der|die|das|schwarz|weiß|weiss|grau|matte|fussmatte|fußmatte|größe|stück|zubehör|herren|damen)\b|[ßäöü]"),
@@ -132,7 +135,8 @@ def is_accessory(title: str | None, category: str | None) -> bool:
 def adjust_display(scores: dict, products: dict, keys: dict) -> dict:
     """Ordre d'affichage : boutique dont la plupart des titres (≥ 50 %, 20 produits au moins) sont dans une autre langue
     que celle du marché (Matten Welt, titres allemands sur le marché français, 25/11), titre technique, prix bien
-    au-dessus du prix habituel du rayon (médiane des produits du rayon) : reculent."""
+    au-dessus du prix habituel du rayon (médiane de ses produits, accessoires exclus : un iPhone était jugé trop cher à
+    côté des coques, 22/12) : reculent."""
     foreign = defaultdict(lambda: [0, 0])
     prices = defaultdict(list)
     for (m, k), kv in keys.items():
@@ -140,7 +144,7 @@ def adjust_display(scores: dict, products: dict, keys: dict) -> dict:
         f = foreign[(m, kv[4])]
         f[0] += foreign_title(row.get("title"), m)
         f[1] += 1
-        if row.get("min_price"):
+        if row.get("min_price") and not is_accessory(row.get("title"), row.get("category")):
             prices[(m, kv[0])].append(row["min_price"])
     median = {key: sorted(v)[len(v) // 2] for key, v in prices.items()}
     out = {}
@@ -160,10 +164,10 @@ def adjust_display(scores: dict, products: dict, keys: dict) -> dict:
 
 def diversify(scores: dict, keys: dict) -> dict:
     """Score d'affichage avec variété : keys[(m, k)] = (rayon, marque, modèle, sous-rayon, boutique). Dans chaque rayon,
-    le i-ème produit d'une même marque (classés par score) est multiplié par BRAND_DECAY**i (0,88), d'un même modèle par
-    FAMILY_DECAY**i, d'un même sous-rayon par SOUS_DECAY**i, d'une même boutique par SHOP_DECAY**i."""
+    le score du i-ème produit d'une même marque (classés par score) est divisé par 1 + BRAND_STEP × i, d'un même modèle
+    par 1 + FAMILY_STEP × i (2e couleur : moitié), d'un même sous-rayon et d'une même boutique de la même façon."""
     out = dict(scores)
-    for idx, decay in ((1, BRAND_DECAY), (2, FAMILY_DECAY), (3, SOUS_DECAY), (4, SHOP_DECAY)):
+    for idx, step in ((1, BRAND_STEP), (2, FAMILY_STEP), (3, SOUS_STEP), (4, SHOP_STEP)):
         groups = defaultdict(list)
         for mk, kv in keys.items():
             if kv[idx]:
@@ -171,7 +175,7 @@ def diversify(scores: dict, keys: dict) -> dict:
         for g in groups.values():
             g.sort(key=lambda mk: -scores[mk])
             for i, mk in enumerate(g):
-                out[mk] *= decay ** i
+                out[mk] /= 1 + step * i
     return out
 # Demande par rayon : recherches et clics observés sur le site (high-tech surtout, 24/11) et prix moyen du rayon.
 # Poids de départ des rayons et des marchés (03/12, demande du propriétaire : « donner sa chance à chaque produit, quel que
@@ -556,7 +560,7 @@ def product_value(row: dict, pct: float | None, rayon: str | None, eur: float = 
     rayon, du sous-rayon et de la marque, × fiabilité du marchand, × audience du marché (demand : mesurés chaque nuit
     par scripts/demand.py ; sans mesure, poids de départ RAYON_DEMAND et MARKET_WEIGHT), ÷ 5 sans photo, × 1,3 en bon
     plan ou en baisse, + 15 % par boutique de plus qui le vend (jusqu'à 4 : c'est une vraie comparaison).
-    display : variante pour l'ordre d'affichage (DISPLAY_PRICE_CAP, puissance 0,3, + 30 % par boutique, marque ×1,6 au plus)."""
+    display : variante pour l'ordre d'affichage (DISPLAY_PRICE_CAP, puissance 0,3, × nombre de boutiques, marque ×1,6 au plus)."""
     d = demand or {}
     price = min((row.get("min_price") or 0) * eur, DISPLAY_PRICE_CAP if display else VALUE_PRICE_CAP)
     r = rayon or "autres"
@@ -575,7 +579,7 @@ def product_value(row: dict, pct: float | None, rayon: str | None, eur: float = 
         v /= 5
     if row.get("deal_ok") or row.get("drop_pct"):
         v *= 1.3
-    return v * (1 + (0.3 if display else 0.15) * min(max((row.get("merchants_count") or 1) - 1, 0), 4))
+    return v * (1 + (1.0 if display else 0.15) * min(max((row.get("merchants_count") or 1) - 1, 0), 4))
 
 
 def rank_mix(value: float, market: str, key: str) -> int:
@@ -763,15 +767,30 @@ class Neighbours:
         return [k for sc, k in found[:n] if sc > 0]
 
 
-def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dict, run_start: str) -> None:
-    """Ajoute à chaque fiche (prod["doc"]) les données de sa page : r, s, a (voir PAGE_FIELDS)."""
+def set_aside(dropped: list, products: dict, rank_value: dict) -> dict[str, dict]:
+    """Retire de products les produits écartés du catalogue et rend la « réserve » : ceux que plusieurs boutiques vendent. Leur
+    fiche reste en ligne, refaite chaque nuit dans les fragments R2, sans ligne d'index : ni rayon, ni recherche, ni plan du site.
+    22/12 : la moitié des pages lues par Google étaient des 404, et 8 de ces produits sur 10 étaient encore vendus (la base
+    gratuite est limitée à 500 Mo, pas les fragments)."""
+    reserve = defaultdict(dict)
+    for m, k in dropped:
+        prod = products[m].pop(k)
+        if (prod["row"].get("merchants_count") or 0) >= 2:
+            prod["row"][RANK_COL] = rank_mix(rank_value[(m, k)], m, k)
+            reserve[m][k] = prod
+    return reserve
+
+
+def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dict, run_start: str, reserve: dict | None = None) -> None:
+    """Ajoute à chaque fiche (prod["doc"]) les données de sa page : r, s, a (voir PAGE_FIELDS). reserve : voir set_aside."""
+    online = {m: {**prods, **(reserve or {}).get(m, {})} for m, prods in products.items()}
     eff = {}                                                   # (marché, clé) → (rayon, sous-rayon) de la base si connus
-    for m, prods in products.items():
+    for m, prods in online.items():
         for k in prods:
             e = existing.get((m, k)) or {}
             eff[(m, k)] = (e.get("rayon") or rayon_of.get((m, k)), e.get("sous"))
     markets_of = defaultdict(list)
-    for m, prods in products.items():
+    for m, prods in online.items():
         for k in prods:
             markets_of[k].append(m)
     for m, prods in products.items():
@@ -786,7 +805,7 @@ def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         for lst in (*by_rayon.values(), *by_sous.values()):
             lst.sort()
         near = {}                                              # (rayon, sous-rayon) → Neighbours, calculé à la demande
-        for k, p in prods.items():
+        for k, p in online[m].items():
             r = p["row"]
             ray, sous = eff[(m, k)]
             similar = []
@@ -802,8 +821,8 @@ def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dic
                              "sous_rayon": sous, "updated_at": run_start, "mix": r.get(RANK_COL)}
             p["doc"]["s"] = [{**page_row(prods[x]["row"], CARD_FIELDS), "ean": x, "slug": slug_of.get((m, x)) or slugify_title(prods[x]["row"].get("title") or ""),
                               "rayon": ray} for x in similar]
-            p["doc"]["a"] = [{"market": m2, "ean": k, "slug": slug_of.get((m2, k)) or slugify_title(products[m2][k]["row"].get("title") or ""),
-                              "merchants_count": products[m2][k]["row"].get("merchants_count") or 0}
+            p["doc"]["a"] = [{"market": m2, "ean": k, "slug": slug_of.get((m2, k)) or slugify_title(online[m2][k]["row"].get("title") or ""),
+                              "merchants_count": online[m2][k]["row"].get("merchants_count") or 0}
                              for m2 in markets_of[k] if m2 != m] if re.fullmatch(r"\d{14}", k) else []
 
 
@@ -1942,14 +1961,14 @@ def main():
     dropped = spare_removals(dropped, existing, products, args.new_max)
     if n_old > args.new_max:
         print(f"Retraits de l'index plafonnés : {args.new_max} sur {n_old} (le reste aux prochains relevés)")
-    for m, k in dropped:
-        del products[m][k]
+    reserve = set_aside(dropped, products, rank_value)
     by_rayon = defaultdict(int)
     for mk in kept:
         by_rayon[rayon_of[mk]] += 1
     mix_summary = catalog_mix(products, kept, owner, rayon_of, value)
     print(f"Catalogue : {len(kept)} produits gardés sur {total} ({SHOP_FLOOR} par boutique au moins, puis {extra} "
-          f"choisis par valeur) ; {sum(1 for mk in dropped if mk in existing)} retirés de l'index ; "
+          f"choisis par valeur) ; {sum(1 for mk in dropped if mk in existing)} retirés de l'index, "
+          f"fiches comparées gardées hors index : { {m: len(v) for m, v in reserve.items()} } ; "
           f"par rayon : {dict(sorted(by_rayon.items(), key=lambda x: -x[1]))}")
 
     # Index Supabase : produits nouveaux ou modifiés, et produits disparus (remis à zéro).
@@ -1961,7 +1980,7 @@ def main():
             # un flux en échec ou une nouvelle règle se rattrapent seuls, sans réécriture massive.
             prod["row"][RANK_COL] = rank_mix(rank_value[(market, key)], market, key)
             same = prev and prev["sig"] == row_sig(prod["row"])
-            if same and prev.get("mix") == prod["row"][RANK_COL] and not (args.bootstrap or args.reindex or args.full):
+            if same and abs((prev.get("mix") or 0) - prod["row"][RANK_COL]) <= RANK_SLACK and not (args.bootstrap or args.reindex or args.full):
                 continue
             row = {**prod["row"], "market": market, "updated_at": run_start}
             row["slug"] = prev["slug"] if prev else slugify_title(row["title"])
@@ -1975,7 +1994,7 @@ def main():
     # Fiche modifiée sans changement d'état du flux (offre aberrante écartée, titre décodé…) : son fragment aussi.
     for r in rows:
         dirty_shards[r["market"]].add(shard_of(r["ean"]))
-    for m, k in dropped:               # fiche retirée de l'index : retirée aussi de son fragment
+    for m, k in dropped:               # fiche retirée de l'index : retirée aussi de son fragment, ou refaite (réserve)
         if (m, k) in existing:
             dirty_shards[m].add(shard_of(k))
     if args.bootstrap or args.full:
@@ -2011,10 +2030,10 @@ def main():
         print(f"  ⚠ fiches en rupture non écrites : {str(e)[:150]}")
     slug_of = {mk: v["slug"] for mk, v in existing.items()}
     slug_of.update({(r["market"], r["ean"]): r["slug"] for r in rows})
-    embed_page_data(products, existing, slug_of, rayon_of, run_start)
+    embed_page_data(products, existing, slug_of, rayon_of, run_start, reserve)
     editorial, extra_urls = editorial_pages(products, existing, slug_of, rayon_of, today)
     shard_members = defaultdict(lambda: defaultdict(dict))
-    for market, prods in products.items():
+    for market, prods in (*products.items(), *reserve.items()):
         for key, prod in prods.items():
             sid = shard_of(key)
             if sid in dirty_shards[market]:
@@ -2082,7 +2101,7 @@ def main():
             print(f"Bons plans de l'étranger (R2) : { {m: len(v['items']) for m, v in fd.items()} }")
     except Exception as e:  # noqa: BLE001 — la sélection de la veille reste en place
         print(f"  ⚠ bons plans de l'étranger non écrits : {str(e)[:150]}")
-    tp.notify_indexnow(run_start)
+    tp.notify_indexnow(run_start, extra_urls)
     try:   # sitemap servi par le Worker (après l'index : il reprend les fiches du jour)
         print(f"Sitemap (R2) : {write_sitemaps(extra_urls)}")
     except Exception as e:  # noqa: BLE001 — le sitemap de la veille reste en place
