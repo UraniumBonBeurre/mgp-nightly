@@ -1321,6 +1321,8 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
         "o": [{"id": f"{o['m']}-{o['c'][0]}", "m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "op": crossed(o),
                "c": o["c"], "u": o["u"], "f": o["f"], "h": o["h"], **({"sh": o["sh"]} if o.get("sh") is not None else {})}
               for o in sorted(active, key=lambda o: o["p"])],
+        # Vendu seulement par des boutiques d'un autre pays : titre dans leur langue (render.ts, robots de la fiche)
+        **({"ext": True} if all(o.get("ext") for o in active) else {}),
     }
     return {"row": row, "doc": doc}
 
@@ -1345,7 +1347,7 @@ def offers_from_doc(doc: dict, merchant_key: str, condition: str) -> list[dict]:
     # Mêmes filtres qu'à l'import (track_prices.row_to_offer) : les fiches anciennes peuvent contenir des prix
     # « bidon » et des titres encodés (offres de PCHUB reprises pendant la protection d'un flux effondré).
     return [{"m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "o": o["op"], "s": True, "c": o["c"], "h": o["h"],
-             **({"sh": o["sh"]} if o.get("sh") is not None else {}),
+             **({"sh": o["sh"]} if o.get("sh") is not None else {}), **({"ext": True} if doc.get("ext") else {}),
              "x": None, "u": o["u"], "f": o["f"], "t": tp.unescape_text(doc["t"] or ""),
              "b": tp.unescape_text(doc["b"]) if doc.get("b") else doc.get("b"), "i": doc["i"], "cat": doc["cat"],
              "d": doc.get("d")}
