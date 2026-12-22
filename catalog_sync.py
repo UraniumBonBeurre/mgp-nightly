@@ -400,6 +400,23 @@ def prices_crashed(prev: dict, incoming: dict) -> str | None:
     return f"prix cassés : {n} sur {len(pairs)} changés de plus de ×3" if n >= max(PRICE_CRASH_MIN, PRICE_CRASH_SHARE * len(pairs)) else None
 
 
+VAT_RATES = {"fr": 1.2, "uk": 1.2, "de": 1.19, "it": 1.22, "es": 1.21}
+VAT_SHIFT_SHARE = 0.4
+
+
+def vat_shift(prev: dict, incoming: dict, market: str) -> str | None:
+    """Flux dont les prix ont bougé d'un coup du montant exact de la TVA (40 % des offres au moins, 100 au minimum) : la
+    boutique donne sans doute ses prix hors taxes, ou l'inverse. Signalé sans rien corriger, car ce peut être une opération
+    « TVA offerte ». PCHUB.UK, passé TTC le 01/12, est resté affiché 20 % trop cher pendant trois semaines."""
+    pairs = [(num(o["price"]), prev[aw]["p"]) for aw, o in incoming.items()
+             if o["price"] and aw in prev and prev[aw]["p"] and not prev[aw].get("x")]
+    for factor in (VAT_RATES[market], 1 / VAT_RATES[market]) if market in VAT_RATES else ():
+        n = sum(1 for p, q in pairs if abs(p / q / factor - 1) < 0.003)
+        if n >= max(PRICE_CRASH_MIN, VAT_SHIFT_SHARE * len(pairs)):
+            return f"{n} prix sur {len(pairs)} ont changé de {(factor - 1) * 100:+.0f} % d'un coup, le montant exact de la TVA"
+    return None
+
+
 # Colonnes comparées à l'index existant : une ligne n'est renvoyée que si l'une d'elles a changé.
 SIG_NUM = ("min_price", "max_price", "old_price", "refurbished_min_price", "prev_price")
 SIG_COLS = ("title", "brand", "category", "image_url", "offers_count", "merchants_count", "best_merchant", "deal_ok",
@@ -1594,7 +1611,7 @@ def main():
     print(f"Relevé {today} — {len(feeds)} flux")
     offers_by_key: dict[tuple[str, str], list[dict]] = defaultdict(list)
     touched: set[tuple[str, str]] = set()
-    feeds_rows, reasons = [], []
+    feeds_rows, reasons, vat_alerts = [], [], []
     failed, guarded, pending_states = [], [], []     # états écrits en dernier : un arrêt en cours de route ne perd aucun changement
 
     from concurrent.futures import ThreadPoolExecutor
@@ -1657,6 +1674,9 @@ def main():
             feed, incoming, prev = got
             if (crash := prices_crashed(prev, incoming)):     # comme un flux en échec : offres de la veille gardées, avec leur date
                 raise ValueError(crash)
+            if (shift := vat_shift(prev, incoming, feed.market)):
+                vat_alerts.append(f"{feed.merchant_name or feed.merchant_key} ({feed.market.upper()}) : {shift}")
+                print(f"  ⚠ TVA : {vat_alerts[-1]}")
             state_key = f"{PREFIX}/state/{feed.feed_id}.json.gz"
             if args.bootstrap and not prev:
                 prev = {aw: {"k": o["ean"], "p": None, "o": None, "s": None, "c": None,
@@ -1873,8 +1893,9 @@ def main():
     changed = [r for r in rows if (r["market"], r["ean"]) in existing]
     if not args.bootstrap:
         new = order_new_rows(new, value)                                     # comparables d'abord, puis chaque boutique à tour de rôle
-        # baisses d'abord, changements du seul rang d'intérêt en dernier (rattrapés les nuits suivantes)
-        changed.sort(key=lambda r: (r["_rank_only"], r.get("drop_pct") is None, -(r.get("merchants_count") or 0)))
+        # Marché français d'abord (22/12 : une boutique britannique peut changer 46 000 prix en une nuit), puis les baisses ;
+        # changements du seul rang d'intérêt en dernier (rattrapés les nuits suivantes)
+        changed.sort(key=lambda r: (r["_rank_only"], r["market"] != "fr", r.get("drop_pct") is None, -(r.get("merchants_count") or 0)))
         if len(new) > args.new_max or len(changed) > CHANGED_ROWS_MAX:
             print(f"Écritures plafonnées : {min(len(new), args.new_max)} nouveaux sur {len(new)}, "
                   f"{min(len(changed), CHANGED_ROWS_MAX)} modifiés sur {len(changed)} ; le reste aux prochains relevés")
@@ -1892,7 +1913,7 @@ def main():
         list(pool.map(lambda s: r2_put_json(*s, cache_seconds=0), pending_states))
     print(f"R2 : {len(pending_states)} états de flux écrits")
     tp._sb("POST", "feeds?on_conflict=feed_id", feeds_rows, prefer="resolution=merge-duplicates,return=minimal")
-    publish_mix(mix_summary, today)
+    publish_mix(mix_summary, today, vat_alerts)
     tp._sb("POST", "rpc/refresh_brand_index", {})
     try:   # vocabulaire de la recherche (fautes de frappe corrigées sur les mots du catalogue, 06/12)
         tp._sb("POST", "rpc/refresh_search_words", {})
@@ -2026,8 +2047,9 @@ def catalog_mix(products: dict, kept: set, owner: dict, rayon_of: dict, value: d
     return res
 
 
-def publish_mix(summary: dict, today: str) -> None:
-    """Écrit la composition du catalogue et signale (Telegram) les marchands entrés ou sortis depuis la veille."""
+def publish_mix(summary: dict, today: str, alerts: list = ()) -> None:
+    """Écrit la composition du catalogue et signale (Telegram) les marchands entrés ou sortis depuis la veille, et ceux dont
+    les prix ont changé du montant de la TVA (alerts, voir vat_shift)."""
     try:
         prev = (tp._sb("GET", "dashboard_cache?select=value&key=eq.catalog_mix") or [{}])[0].get("value") or {}
     except RuntimeError:
@@ -2045,6 +2067,7 @@ def publish_mix(summary: dict, today: str) -> None:
             "updated_at": datetime.now(timezone.utc).isoformat()}], prefer="resolution=merge-duplicates,return=minimal")
     lines = [f"➕ {m.upper()} : {', '.join(v[:12])}{'…' if len(v) > 12 else ''}" for m, v in summary["changes"]["entered"].items()]
     lines += [f"➖ {m.upper()} : {', '.join(v[:12])}{'…' if len(v) > 12 else ''}" for m, v in summary["changes"]["left"].items()]
+    lines += [f"⚠️ {a}. À vérifier sur son site : prix hors taxes, ou opération « TVA offerte » ?" for a in alerts]
     tok, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
     if lines and tok and chat and pm:
         data = urllib.parse.urlencode({"chat_id": chat, "text": "🛒 Marchands du catalogue (relevé de la nuit)\n\n" + "\n".join(lines)}).encode()
