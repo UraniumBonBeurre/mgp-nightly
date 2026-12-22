@@ -387,6 +387,19 @@ def update_state(state: dict, incoming: dict, today: str) -> tuple[dict, set]:
     return new, touched
 
 
+PRICE_CRASH_SHARE, PRICE_CRASH_MIN = 0.25, 100
+
+
+def prices_crashed(prev: dict, incoming: dict) -> str | None:
+    """Flux aux prix cassés : un quart au moins de ses offres (100 au minimum) ont changé de plus de ×3 depuis le dernier
+    relevé. Retourne le motif, ou None. PCHUB.UK a donné 3,60 £ à 25 630 articles du 8 au 10/12 : un serveur à 200 000 £
+    s'affichait à 3,60 £, et ce prix restait dans l'historique de la fiche."""
+    pairs = [(num(o["price"]), prev[aw]["p"]) for aw, o in incoming.items()
+             if o["price"] and aw in prev and prev[aw]["p"] and not prev[aw].get("x")]
+    n = sum(1 for p, q in pairs if not q / 3 <= p <= q * 3)
+    return f"prix cassés : {n} sur {len(pairs)} changés de plus de ×3" if n >= max(PRICE_CRASH_MIN, PRICE_CRASH_SHARE * len(pairs)) else None
+
+
 # Colonnes comparées à l'index existant : une ligne n'est renvoyée que si l'une d'elles a changé.
 SIG_NUM = ("min_price", "max_price", "old_price", "refurbished_min_price", "prev_price")
 SIG_COLS = ("title", "brand", "category", "image_url", "offers_count", "merchants_count", "best_merchant", "deal_ok",
@@ -1642,6 +1655,8 @@ def main():
             if got is None:
                 continue
             feed, incoming, prev = got
+            if (crash := prices_crashed(prev, incoming)):     # comme un flux en échec : offres de la veille gardées, avec leur date
+                raise ValueError(crash)
             state_key = f"{PREFIX}/state/{feed.feed_id}.json.gz"
             if args.bootstrap and not prev:
                 prev = {aw: {"k": o["ean"], "p": None, "o": None, "s": None, "c": None,

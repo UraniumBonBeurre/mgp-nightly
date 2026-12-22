@@ -39,11 +39,11 @@ def cheapest(offers) -> dict[tuple[str, str], dict]:
 
 
 def changes(merchant: str, state: dict, incoming: dict) -> dict[str, dict] | None:
-    """Offres du matin épuisées (None) ou dont le prix ou le lien a changé. None si le flux paraît incomplet."""
+    """Offres du matin épuisées (None) ou dont le prix ou le lien a changé. None si le flux paraît incomplet ou ses prix cassés."""
     morning = {i: {**v, "id": i} for i, v in state.items() if v["s"] and not v["x"]}
     now = {i: {"id": i, "k": o["ean"], "c": o["condition"], "p": cs.num(o["price"]), "op": cs.num(o["old_price"]),
                "sh": cs.num(o.get("shipping")), "u": o["merchant_url"]} for i, o in incoming.items() if o["in_stock"]}
-    if sum(i not in now for i in morning) > GONE_MAX * len(morning):
+    if sum(i not in now for i in morning) > GONE_MAX * len(morning) or cs.prices_crashed(state, incoming):
         return None
     live, out = cheapest(now.values()), {}
     for (ean, cond), old in cheapest(morning.values()).items():
@@ -65,7 +65,7 @@ def main():
         found = changes(feed.merchant_key, cs.r2_get_json(f"{cs.PREFIX}/state/{feed.feed_id}.json.gz") or {}, tp.download_feed(feed))
         label = f"{feed.merchant_name} ({feed.condition})"
         if found is None:
-            print(f"{label} : flux incomplet, ignoré")
+            print(f"{label} : flux incomplet ou prix cassés, ignoré")
             read.discard(feed.merchant_key)
             continue
         for ean, o in found.items():
