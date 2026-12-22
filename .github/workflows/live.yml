@@ -1,5 +1,5 @@
 # ══════════════════════════════════════════════════════════════════════════════
-# live.yml — Offres de Darty, Fnac et Rue du Commerce revues en journée (scripts/live_offers.py, ~2 min)
+# live.yml — Offres de Darty, Fnac, Rue du Commerce et leurs vendeurs tiers revues en journée (scripts/live_offers.py, ~4 min)
 #
 # Dépôt public mgp-nightly (minutes illimitées), copié depuis le dépôt privé par sync_jobs.yml : ne pas modifier ici.
 # Lancé toutes les 3 heures en journée par le Worker Cloudflare (worker/src/cron.ts), jamais pendant le relevé de nuit.
