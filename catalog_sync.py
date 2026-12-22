@@ -932,6 +932,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         # Guides et marques : produits comparés d'abord (22/12). 59 % des liens des pages de marque françaises menaient à une
         # fiche à une seule boutique ; ChatGPT ouvre ces pages puis chacun de leurs liens.
         compared_first = lambda k: ((ok[k]["row"].get("merchants_count") or 0) < 2, mix(k))
+        n_compared = lambda keys: sum((ok[k]["row"].get("merchants_count") or 0) >= 2 for k in keys)
         groups, brands = defaultdict(list), defaultdict(list)
         for k, p in ok.items():
             e = existing.get((m, k)) or {}
@@ -963,14 +964,16 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
                 under = [k for k in keys if ok[k]["row"]["min_price"] <= t]
                 g["bands"][str(t)] = {**summary(under), "items": [item(k) for k in under[:GUIDE_ITEMS]]}
             by_rayon[ray][sous] = g
-            index[ray][sous] = {"n": len(keys), "median": g["median"], "bands": bands}
+            index[ray][sous] = {"n": len(keys), "c": n_compared(keys), "median": g["median"], "bands": bands}
             for k in keys:
                 prods[k]["doc"].setdefault("r", {})["guide"] = True
         for ray, sous_map in by_rayon.items():
             files[f"pages/guides/{m}/{ray}.json"] = {"date": today, "sous": sous_map}
         files[f"pages/guides/{m}/index.json"] = {"date": today, "rayons": index}
 
-        top_brands = sorted(((b, ks) for b, ks in brands.items() if len(ks) >= BRAND_MIN), key=lambda x: -len(x[1]))[:BRAND_MAX]
+        # Les marques qui ont le plus de produits comparés (22/12). Avant, les plus fournies : 83 pages françaises sur 300 sans rien
+        # à comparer (Omara.es, Fussmattenwelt…), et 327 marques d'au moins 6 produits comparés sans page (Kärcher, Belkin, Kobo…).
+        top_brands = sorted(((b, ks) for b, ks in brands.items() if len(ks) >= BRAND_MIN), key=lambda x: (-n_compared(x[1]), -len(x[1])))[:BRAND_MAX]
         bindex, buckets = {}, defaultdict(dict)
         for b, keys in top_brands:
             names = defaultdict(int)
@@ -985,7 +988,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             for k in keys:
                 e = existing.get((m, k)) or {}
                 rayons[e.get("rayon") or rayon_of.get((m, k)) or "autres"] += 1
-            bindex[slug] = {"name": name, "n": len(keys)}
+            bindex[slug] = {"name": name, "n": len(keys), "c": n_compared(keys)}
             buckets[hashlib.sha1(slug.encode()).hexdigest()[0]][slug] = {
                 "name": name, **summary(keys), "items": [item(k) for k in keys[:BRAND_ITEMS]],
                 "rayons": sorted(((r, c) for r, c in rayons.items() if r != "autres"), key=lambda x: -x[1])[:6]}
