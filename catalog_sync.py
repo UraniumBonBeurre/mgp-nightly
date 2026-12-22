@@ -980,8 +980,9 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         ok = {k: p for k, p in prods.items() if p["row"].get("image_url") and p["row"].get("offers_count") and (p["row"].get("min_price") or 0) > 0}
         mix = lambda k: ok[k]["row"].get(RANK_COL) if ok[k]["row"].get(RANK_COL) is not None else 2 ** 28
         # Guides et marques : produits comparés d'abord (22/12). 59 % des liens des pages de marque françaises menaient à une
-        # fiche à une seule boutique ; ChatGPT ouvre ces pages puis chacun de leurs liens.
-        compared_first = lambda k: ((ok[k]["row"].get("merchants_count") or 0) < 2, mix(k))
+        # fiche à une seule boutique ; ChatGPT ouvre ces pages puis chacun de leurs liens. Accessoires après les vrais produits.
+        extra = {k for k, p in ok.items() if is_accessory(p["row"].get("title"), p["row"].get("category"))}
+        compared_first = lambda k: ((ok[k]["row"].get("merchants_count") or 0) < 2, k in extra, mix(k))
         n_compared = lambda keys: sum((ok[k]["row"].get("merchants_count") or 0) >= 2 for k in keys)
         groups, brands = defaultdict(list), defaultdict(list)
         for k, p in ok.items():
@@ -997,8 +998,8 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             prices = sorted(r["min_price"] for r in rows)
             # « Le moins cher » (22/12) : ni accessoire, ni intrus à moins de 10 % du prix médian (5 % pour une marque). Avant : un
             # thermomètre à 3,99 € chez les réfrigérateurs, un amplificateur de voiture chez les téléviseurs, une coque chez Honor.
-            extra = {k for k in keys if is_accessory(ok[k]["row"].get("title"), ok[k]["row"].get("category"))}
-            real = [k for k in keys if ok[k]["row"]["min_price"] >= floor * prices[len(prices) // 2] and (k not in extra or 2 * len(extra) > len(keys))]
+            tools = 2 * sum(k in extra for k in keys) > len(keys)                   # sous-rayon d'accessoires : tous gardés
+            real = [k for k in keys if ok[k]["row"]["min_price"] >= floor * prices[len(prices) // 2] and (tools or k not in extra)]
             gaps = [k for k in keys if (ok[k]["row"].get("merchants_count") or 0) >= 2 and ok[k]["row"].get("max_price")]
             drops = [k for k in keys if ok[k]["row"].get("drop_pct") and (ok[k]["row"].get("price_changed_at") or "") >= since]
             return {"n": len(keys), "merchants": shop_count(rows),
