@@ -79,6 +79,8 @@ MARKETPLACES = tuple(
     for key, mid, name, fids in (("darty-fr", 7735, "Darty", (116518, 116519, 116520)),
                                  ("fnac-fr", 12665, "Fnac", (116912, 116913, 116914)),
                                  ("rue-du-commerce", 6901, "Rue du Commerce", (85641, 95556))) for fid in fids)
+THIRD_SELLERS = False                            # en attente du choix du propriétaire (22/12) ; True : lus dès le relevé suivant
+RETAILERS = PERIMETER + (MARKETPLACES if THIRD_SELLERS else ())
 
 # ── Tous les autres partenaires (docs/PLAN-REORIENTATION.md §0.4 quater) ────
 # Construits chaque nuit depuis la liste des flux Awin des programmes rejoints.
@@ -450,7 +452,7 @@ def build_perimeter() -> list[Feed]:
         rows = list(csv.DictReader(io.StringIO(r.read().decode("utf-8", "replace"))))
     by_fid = {int(x["Feed ID"]): x for x in rows if (x.get("Feed ID") or "").isdigit()}
     feeds = [Feed(**{**f.__dict__, "last_imported": (by_fid.get(f.feed_id, {}).get("Last Imported") or "")[:10] or None})
-             for f in PERIMETER + MARKETPLACES]
+             for f in RETAILERS]
     partners = []
     # Flux « test » écarté seulement si la boutique en a un autre (28/11 : Geepas et Body Body n'ont qu'un flux, nommé
     # « AwinTest » / « Awin Feed Test », qui est leur vrai catalogue).

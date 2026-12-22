@@ -68,7 +68,7 @@ def main():
     args = ap.parse_args()
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     offers: dict[str, dict] = {}
-    feeds = tp.PERIMETER + tp.MARKETPLACES
+    feeds = tp.RETAILERS
     read = {f.merchant_key for f in feeds}
     for feed in feeds:
         state = cs.r2_get_json(f"{cs.PREFIX}/state/{feed.feed_id}.json.gz") or {}

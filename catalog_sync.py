@@ -1789,7 +1789,7 @@ def main():
     prefer = {m: frozenset(e for e, who in d.items() if len(who) >= 2) for m, d in owners.items()}
     # Places de marché : codes-barres vendus par une boutique en France, ou relevés depuis moins de 30 jours chez une enseigne ou ses
     # vendeurs tiers (épuisés ou jamais vendus chez elle)…
-    sought = frozenset(owners["fr"]) | {v["k"] for f in tp.PERIMETER + tp.MARKETPLACES
+    sought = frozenset(owners["fr"]) | {v["k"] for f in tp.RETAILERS
                                         for v in (r2_get_json(f"{PREFIX}/state/{f.feed_id}.json.gz") or {}).values()}
     del owners
 
