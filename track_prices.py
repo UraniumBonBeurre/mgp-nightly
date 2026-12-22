@@ -73,7 +73,9 @@ PERIMETER = (
 CORE_ADVERTISERS = {12665, 7735, 6901}       # Fnac, Darty, Rue du Commerce : flux ci-dessus seulement
 # Aussui (127361) : recharges de jeux (V-Bucks…), sans code-barres, en euros et en anglais (aurait rempli le marché
 # français de codes numériques), 21/11. El Corte Inglés (13075), ignoré faute de marché espagnol, repris le 21/11.
-SKIP_ADVERTISERS = {127361}
+# 22/12 : blitec.de (15079) ne vend qu'aux professionnels, écoles et administrations (« Nur für Gewerbe, Schulen & Behörden ») ;
+# il passait pour le moins cher sur 363 fiches françaises. Dean Morris Cards (28517) : toutes ses pages produit renvoient 404.
+SKIP_ADVERTISERS = {127361, 15079, 28517}
 ONLY_FEEDS = {26009: {110451}}               # AliExpress : flux « Bestsellers » seulement
 SKIP_FEED_NAME = re.compile(r"test|livre|libro|book|\bold\b|occasion", re.IGNORECASE)
 # Un marché = une devise + une langue. En euros, la langue du flux départage France et Allemagne.
@@ -101,12 +103,18 @@ INDEXNOW_KEY = "e2f569046b3da5ad02dbfbd17528d111"  # public : servi à {SITE}/{c
 INDEXNOW_MARKETS = ("fr", "uk", "de", "us", "it", "es")    # marchés indexés (src/lib/markets.ts, SITES indexable)
 BATCH = 500
 REMOVAL_GUARD = 0.5  # flux < 50 % des offres actives → suspect, pas de retrait
-# Flux dont les prix sont hors TVA : clé de la boutique → facteur, prix et prix barré remis TTC.
-# GamingKit (22/12) : son site et son flux donnent depuis le 30/11 un prix hors TVA, ajoutée au panier (85,17 £ affichés,
-# 102,20 £ à payer) ; il passait pour le moins cher de 17 % sur 26 000 fiches, 33 clics et aucune vente.
-# PCHUB.UK y était du 25/11 au 21/12, alors que son flux est TTC depuis le 01/12 : 46 000 produits affichés 20 % trop cher
-# (AirPods Max à 598 £ au lieu de 499 £). Un tel basculement est maintenant signalé par catalog_sync.vat_shift.
-EX_VAT = {"gamingkit": Decimal("1.2")}
+# Flux dont les prix sont hors TVA : numéro du flux → facteur, prix et prix barré remis TTC. Par flux et non par boutique :
+# celui de HTVRONT est hors TVA en français, TTC en allemand. Contrôlés le 22/12 sur les pages des boutiques.
+EX_VAT = {
+    113741: Decimal("1.2"),    # GamingKit : TVA ajoutée au panier depuis le 30/11 (85,17 £ affichés, 102,20 £ à payer) ; passait
+                               # pour le moins cher de 17 % sur 26 000 fiches, 33 clics et aucune vente
+    94349: Decimal("1.19"),    # Akko : 149,99 € dans le flux, 178,49 € « Tax included » sur le site
+    100736: Decimal("1.19"),   # MonsGeek
+    119510: Decimal("1.2"),    # HTVRONT, flux français
+    118561: Decimal("1.2"),    # Anchor & Crew
+}
+# PCHUB.UK (115609) y était du 25/11 au 21/12, alors que son flux est TTC depuis le 01/12 : 46 000 produits affichés 20 % trop
+# cher (AirPods Max à 598 £ au lieu de 499 £). Un tel basculement est maintenant signalé par catalog_sync.vat_shift.
 MAX_OLD_PRICE_RATIO = 4  # prix barré > 4 × prix : erreur de flux (ex. 100 000 € → 49,99 €)
 # Produits reconditionnés vendus dans les flux « neuf » (le prix barré y est le prix du neuf).
 REFURBISHED_NAME = re.compile(r"reconditionn|refurbish|\boccasion\b|seconde vie", re.IGNORECASE)
@@ -262,7 +270,7 @@ def row_to_offer(row: dict, feed: Feed) -> dict | None:
     price = parse_price(row.get("search_price"))
     if price and price >= PRICE_MAX:
         return None
-    vat = EX_VAT.get(feed.merchant_key)
+    vat = EX_VAT.get(feed.feed_id)
     if price and vat:
         price = (price * vat).quantize(Decimal("0.01"))
     name = unescape_text((row.get("product_name") or "").strip())
