@@ -992,13 +992,17 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             if (b := brand_key(p["row"].get("brand"))) and len(b) >= 2:
                 brands[b].append(k)
 
-        def summary(keys):
+        def summary(keys, floor=0.1):
             rows = [ok[k]["row"] for k in keys]
             prices = sorted(r["min_price"] for r in rows)
+            # « Le moins cher » (22/12) : ni accessoire, ni intrus à moins de 10 % du prix médian (5 % pour une marque). Avant : un
+            # thermomètre à 3,99 € chez les réfrigérateurs, un amplificateur de voiture chez les téléviseurs, une coque chez Honor.
+            extra = {k for k in keys if is_accessory(ok[k]["row"].get("title"), ok[k]["row"].get("category"))}
+            real = [k for k in keys if ok[k]["row"]["min_price"] >= floor * prices[len(prices) // 2] and (k not in extra or 2 * len(extra) > len(keys))]
             gaps = [k for k in keys if (ok[k]["row"].get("merchants_count") or 0) >= 2 and ok[k]["row"].get("max_price")]
             drops = [k for k in keys if ok[k]["row"].get("drop_pct") and (ok[k]["row"].get("price_changed_at") or "") >= since]
             return {"n": len(keys), "merchants": shop_count(rows),
-                    "median": prices[len(prices) // 2], "min": item(min(keys, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))),
+                    "median": prices[len(prices) // 2], "min": item(min(real or keys, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))),
                     "gap": item(max(gaps, key=lambda k: ok[k]["row"]["max_price"] - ok[k]["row"]["min_price"])) if gaps else None,
                     "drop": item(max(drops, key=lambda k: ok[k]["row"]["drop_pct"])) if drops else None,
                     "lowest": sum(1 for r in rows if r.get("lowest_since"))}
@@ -1040,7 +1044,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
                 rayons[e.get("rayon") or rayon_of.get((m, k)) or "autres"] += 1
             bindex[slug] = {"name": name, "n": len(keys), "c": n_compared(keys)}
             buckets[hashlib.sha1(slug.encode()).hexdigest()[0]][slug] = {
-                "name": name, **summary(keys), "items": [item(k) for k in keys[:BRAND_ITEMS]],
+                "name": name, **summary(keys, 0.05), "items": [item(k) for k in keys[:BRAND_ITEMS]],
                 "rayons": sorted(((r, c) for r, c in rayons.items() if r != "autres"), key=lambda x: -x[1])[:6]}
             for k in keys:
                 prods[k]["doc"].setdefault("r", {})["brand_slug"] = slug
@@ -1081,7 +1085,8 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             if not slug or slug in mindex:
                 continue
             keys = sorted({x[0] for x in members}, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))
-            cap = {x[0]: x[2] for x in members}
+            # « 256 GB » d'une boutique étrangère = « 256 Go » : une seule ligne dans le comparatif (22/12)
+            cap = {x[0]: x[2][:-1] + ("o" if m == "fr" else "B") for x in members}
             screen = {x[0]: x[3] for x in members}
             sized = len({v for v in screen.values() if v}) > 1                 # iPad Air 11" et 13" : la taille distingue
             variants = [{**item(k), "capacity": f"{screen[k]} · {cap[k]}" if sized and screen[k] else cap[k]} for k in keys]
