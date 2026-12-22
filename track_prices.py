@@ -101,11 +101,12 @@ INDEXNOW_KEY = "e2f569046b3da5ad02dbfbd17528d111"  # public : servi à {SITE}/{c
 INDEXNOW_MARKETS = ("fr", "uk", "de", "us", "it", "es")    # marchés indexés (src/lib/markets.ts, SITES indexable)
 BATCH = 500
 REMOVAL_GUARD = 0.5  # flux < 50 % des offres actives → suspect, pas de retrait
-# Flux dont les prix sont hors TVA : clé de la boutique → facteur (Decimal("1.2")), prix et prix barré remis TTC.
-# Vide depuis le 22/12. PCHUB.UK y était depuis le 25/11 (prix alors hors TVA), mais son flux est passé TTC le 01/12 :
-# 46 000 produits affichés 20 % trop cher pendant trois semaines (AirPods Max à 598 £ au lieu de 499 £). Un tel
-# basculement est maintenant signalé par catalog_sync.vat_shift.
-EX_VAT: dict[str, Decimal] = {}
+# Flux dont les prix sont hors TVA : clé de la boutique → facteur, prix et prix barré remis TTC.
+# GamingKit (22/12) : son site et son flux donnent depuis le 30/11 un prix hors TVA, ajoutée au panier (85,17 £ affichés,
+# 102,20 £ à payer) ; il passait pour le moins cher de 17 % sur 26 000 fiches, 33 clics et aucune vente.
+# PCHUB.UK y était du 25/11 au 21/12, alors que son flux est TTC depuis le 01/12 : 46 000 produits affichés 20 % trop cher
+# (AirPods Max à 598 £ au lieu de 499 £). Un tel basculement est maintenant signalé par catalog_sync.vat_shift.
+EX_VAT = {"gamingkit": Decimal("1.2")}
 MAX_OLD_PRICE_RATIO = 4  # prix barré > 4 × prix : erreur de flux (ex. 100 000 € → 49,99 €)
 # Produits reconditionnés vendus dans les flux « neuf » (le prix barré y est le prix du neuf).
 REFURBISHED_NAME = re.compile(r"reconditionn|refurbish|\boccasion\b|seconde vie", re.IGNORECASE)

@@ -407,7 +407,7 @@ VAT_SHIFT_SHARE = 0.4
 def vat_shift(prev: dict, incoming: dict, market: str) -> str | None:
     """Flux dont les prix ont bougé d'un coup du montant exact de la TVA (40 % des offres au moins, 100 au minimum) : la
     boutique donne sans doute ses prix hors taxes, ou l'inverse. Signalé sans rien corriger, car ce peut être une opération
-    « TVA offerte ». PCHUB.UK, passé TTC le 01/12, est resté affiché 20 % trop cher pendant trois semaines."""
+    « TVA offerte » : voir ce que la boutique fait payer au panier, puis track_prices.EX_VAT."""
     pairs = [(num(o["price"]), prev[aw]["p"]) for aw, o in incoming.items()
              if o["price"] and aw in prev and prev[aw]["p"] and not prev[aw].get("x")]
     for factor in (VAT_RATES[market], 1 / VAT_RATES[market]) if market in VAT_RATES else ():
