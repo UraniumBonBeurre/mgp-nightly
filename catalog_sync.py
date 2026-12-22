@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import statistics
 import sys
 import time
 import unicodedata
@@ -788,6 +789,105 @@ def rayon_facets(rows: dict, place) -> dict:
     return {ray: {part: {kind: top(by) for kind, by in kinds.items()} for part, kinds in parts.items()} for ray, parts in count.items()}
 
 
+# ── Baromètre des prix (22/12, worker/src/barometre.ts) ─────────────────────────────────────────────────────
+BARO_MARKETS = ("fr",)             # trois grandes enseignes suivies depuis le 14/11 ; ailleurs, trop peu de boutiques pour parler des prix du pays
+BARO_START, BARO_DAYS = "2026-11-16", 90         # courbe : pas avant le début du suivi, 90 jours au plus
+BARO_MIN = 60                      # prix au moins pour publier le chiffre d'un rayon ou d'une famille de produits
+
+
+def baro_reference(today: str) -> tuple[str, str]:
+    """Jour auquel les prix sont comparés : fin du Black Friday jusqu'aux soldes, veille des soldes pendant, sinon il y a 30 jours."""
+    if today < "2027-01-06":
+        return "2026-11-30", "black-friday"
+    if today <= "2027-02-02":
+        return "2027-01-05", "soldes"
+    return (datetime.fromisoformat(today) - timedelta(days=30)).date().isoformat(), "30-jours"
+
+
+def price_on(history: list, day: str) -> float | None:
+    """Prix d'une offre un jour donné, d'après ses changements [[date, prix], …] ; None avant le premier relevé."""
+    price = None
+    for d, p in history:
+        if d > day:
+            break
+        price = p
+    return price
+
+
+def barometer(offers: list, today: str) -> dict | None:
+    """Ce qui monte et ce qui baisse, à boutique et produit identiques. offers : (rayon, sous-rayon, boutique, modèle, historique)
+    des offres neuves en vente ; un modèle compte une fois par boutique (une bague en 40 tailles faisait la baisse des objets
+    connectés). Écartées : variations de plus de ×3,3 (erreurs de flux) et boutiques qui ont bougé plus de 60 % de leurs prix
+    dans le même sens (devise, TVA, remise générale) : cela ne dit rien des produits."""
+    ref, kind = baro_reference(today)
+    day = lambda n: (datetime.fromisoformat(today) - timedelta(days=n)).date().isoformat()
+
+    def since(start):
+        rows, shops, seen = [], defaultdict(list), set()
+        for ray, sous, shop, model, h in offers:
+            base = price_on(h, start)
+            if base and 0.3 <= (r := h[-1][1] / base) <= 3.3 and (shop, model) not in seen:
+                seen.add((shop, model))
+                rows.append((ray, sous, shop, h, r))
+                shops[shop].append(r)
+        moved = {s for s, rs in shops.items() if len(rs) >= 20
+                 and max(sum(r > 1.001 for r in rs), sum(r < 0.999 for r in rs)) > 0.6 * len(rs)}
+        return [x for x in rows if x[2] not in moved]
+
+    def stat(rows):
+        rs = [x[4] for x in rows]
+        up, down = [r for r in rs if r > 1.005], [r for r in rs if r < 0.995]
+        pct = lambda r: round(100 * (r - 1), 1)
+        return {"n": len(rs), "up": round(100 * len(up) / len(rs)), "down": round(100 * len(down) / len(rs)),
+                "up_med": pct(statistics.median(up)) if up else 0, "down_med": pct(statistics.median(down)) if down else 0,
+                "avg": pct(math.exp(statistics.fmean(map(math.log, rs))))}
+
+    def by(rows, key):
+        groups = defaultdict(list)
+        for x in rows:
+            if x[0] and x[0] != "autres" and (k := key(x)):
+                groups[k].append(x)
+        out = {}
+        for k, xs in groups.items():
+            if len(xs) < BARO_MIN:
+                continue
+            shops = defaultdict(list)
+            for x in xs:
+                shops[x[2]].append(math.log(x[4]))
+            # Publié si deux boutiques au moins (10 % des prix chacune) vont dans le même sens : sinon, on ne mesurerait que l'une d'elles
+            means = [statistics.fmean(v) for v in shops.values() if len(v) >= 0.1 * len(xs)]
+            st = stat(xs)
+            if len(means) >= 2 and (abs(st["avg"]) < 1 or sum(m * st["avg"] > 0 for m in means) >= 2):
+                out[k] = st
+        return out
+
+    rows, week = since(ref), since(day(7))
+    if len(rows) < BARO_MIN or len(week) < BARO_MIN:
+        return None
+    sous = by(rows, lambda x: x[1] and not x[1].startswith("autres") and f"{x[0]}/{x[1]}")
+    # Courbe (100 le premier jour) : tous les prix, la hausse et la baisse les plus nettes (variation × √nombre, 3 % au moins)
+    first = max(BARO_START, day(BARO_DAYS))
+    days = [(datetime.fromisoformat(first) + timedelta(days=i)).date().isoformat()
+            for i in range((datetime.fromisoformat(today) - datetime.fromisoformat(first)).days + 1)]
+    known = since(first)
+
+    def curve(key):
+        hs = [x[3] for x in known if key in ("", f"{x[0]}/{x[1]}")]
+        total = [0.0] * len(days)
+        for h in hs:
+            base, i, price = price_on(h, first), 0, None
+            for j, d in enumerate(days):
+                while i < len(h) and h[i][0] <= d:
+                    price, i = h[i][1], i + 1
+                total[j] += math.log(min(max(price / base, 0.3), 3.3))
+        return [round(100 * math.exp(t / len(hs)), 1) for t in total] if len(hs) >= BARO_MIN else None
+    order = sorted(sous, key=lambda k: -abs(sous[k]["avg"]) * sous[k]["n"] ** 0.5)
+    curves = lambda keys: next(([k, c] for k in keys if (c := curve(k))), None)
+    lines = [x for x in (curves([""]), curves(k for k in order if sous[k]["avg"] >= 3), curves(k for k in order if sous[k]["avg"] <= -3)) if x]
+    return {"date": today, "ref": ref, "kind": kind, "shops": len({x[2] for x in rows}), "all": stat(rows), "week": stat(week),
+            "rayons": by(rows, lambda x: x[0]), "rayons_week": by(week, lambda x: x[0]), "sous": sous, "from": first, "lines": lines}
+
+
 def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dict, today: str) -> tuple[dict, dict]:
     """R2 (clé → contenu) des guides, marques et prix les plus bas ; et adresses à ajouter au plan du site, par marché.
     Marque aussi les fiches (doc r.guide, r.brand_slug) pour leurs liens vers ces pages."""
@@ -868,6 +968,17 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         for ray, f in rayon_facets({k: ok[k]["row"] for k in ok}, lambda k: ((e := existing.get((m, k)) or {}).get("rayon") or rayon_of.get((m, k)), e.get("sous"))).items():
             files[f"pages/facets/{m}/{ray}.json"] = f
 
+        baro = None
+        try:
+            baro = barometer([((e := existing.get((m, k)) or {}).get("rayon") or rayon_of.get((m, k)), e.get("sous"), o["m"],
+                               " ".join(variant_key(p["row"].get("title")).split()[:6]), o["h"])
+                              for k, p in sorted(ok.items()) for o in p["doc"]["o"] if o["c"] == "new" and o.get("h")], today) if m in BARO_MARKETS else None
+        except Exception as e:  # noqa: BLE001 — page en plus : elle ne doit jamais arrêter le relevé
+            print(f"  ⚠ baromètre des prix non calculé ({m}) : {str(e)[:150]}")
+        if baro:
+            files[f"pages/barometer/{m}.json"] = baro
+            print(f"Baromètre des prix ({m}) : {baro['all']}")
+
         lows = [k for k in ok if ok[k]["row"].get("lowest_since") and ok[k]["row"].get("drop_pct")]
         lows.sort(key=lambda k: (-(ok[k]["row"]["drop_pct"] or 0), mix(k)))
         files[f"pages/lows/{m}.json"] = {"date": today, "n": len(lows), "items": [item(k) for k in lows[:LOWS_ITEMS]]}
@@ -927,7 +1038,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
 
         for view in [v for v in SITEMAP_VIEWS if v == m]:          # vues indexables : code du marché (« en » exclu)
             base = f"{SITE}/{view}"
-            urls[view] += [f"{base}/guides", f"{base}/marques", f"{base}/prix-les-plus-bas"]
+            urls[view] += [f"{base}/guides", f"{base}/marques", f"{base}/prix-les-plus-bas"] + ([f"{base}/barometre-prix"] if baro else [])
             for ray, sm in index.items():
                 for sous, gi in sm.items():
                     urls[view].append(f"{base}/guide/{ray}/{sous}")
