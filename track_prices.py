@@ -79,8 +79,7 @@ MARKETPLACES = tuple(
     for key, mid, name, fids in (("darty-fr", 7735, "Darty", (116518, 116519, 116520)),
                                  ("fnac-fr", 12665, "Fnac", (116912, 116913, 116914)),
                                  ("rue-du-commerce", 6901, "Rue du Commerce", (85641, 95556))) for fid in fids)
-THIRD_SELLERS = False                            # en attente du choix du propriétaire (22/12) ; True : lus dès le relevé suivant
-RETAILERS = PERIMETER + (MARKETPLACES if THIRD_SELLERS else ())
+RETAILERS = PERIMETER + MARKETPLACES                                # vendeurs tiers affichés, toujours sous les boutiques (render.ts, orderOffers)
 
 # ── Tous les autres partenaires (docs/PLAN-REORIENTATION.md §0.4 quater) ────
 # Construits chaque nuit depuis la liste des flux Awin des programmes rejoints.
