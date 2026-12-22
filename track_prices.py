@@ -110,8 +110,8 @@ REMOVAL_GUARD = 0.5  # flux < 50 % des offres actives → suspect, pas de retrai
 EX_VAT = {
     113741: Decimal("1.2"),    # GamingKit : TVA ajoutée au panier depuis le 30/11 (85,17 £ affichés, 102,20 £ à payer) ; passait
                                # pour le moins cher de 17 % sur 26 000 fiches, 33 clics et aucune vente
-    94349: Decimal("1.19"),    # Akko : 149,99 € dans le flux, 178,49 € « Tax included » sur le site
-    100736: Decimal("1.19"),   # MonsGeek
+    94349: Decimal("1.2"),     # Akko : 19,99 € dans le flux, 23,99 € pour un acheteur en France (son site suit la TVA du pays : 23,79 € en Allemagne)
+    100736: Decimal("1.2"),    # MonsGeek, même site
     119510: Decimal("1.2"),    # HTVRONT, flux français
     118561: Decimal("1.2"),    # Anchor & Crew
 }
