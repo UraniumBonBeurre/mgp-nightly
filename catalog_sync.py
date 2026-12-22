@@ -18,6 +18,7 @@ Usage :
 import argparse
 import gzip
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -695,6 +696,7 @@ PAGE_FIELDS = ("title", "brand", "category", "image_url", "offers_count", "merch
                "best_merchant", "prev_price", "price_changed_at", "drop_pct", "lowest_since")
 CARD_FIELDS = ("title", "brand", "image_url", "offers_count", "merchants_count", "min_price", "max_price", "old_price", "best_merchant")
 SIMILAR_N = 8
+SIMILAR_CLOSE = 5                  # les plus proches d'abord (Neighbours) ; les autres suivent la ronde (ring), qui relie toutes les fiches
 
 
 def page_row(r: dict, fields=PAGE_FIELDS) -> dict:
@@ -722,6 +724,45 @@ def ring(items: list[tuple], mix: int, n: int, skip: set) -> list:
     return out
 
 
+class Neighbours:
+    """Produits les plus proches d'un autre, dans une liste (22/12) : mots du titre en commun (un mot rare compte plus) et prix
+    voisin. Avant, les 8 similaires étaient les voisins de rang : un objectif à 680 € pour un appareil photo instantané à 150 €,
+    alors qu'une page ouverte par ChatGPT sur dix est un produit en rupture, où seules ces propositions servent."""
+    COMMON = 150                   # mot présent dans plus de titres : ne sert pas à trouver des candidats
+
+    def __init__(self, items: list[tuple[str, dict]]):
+        self.words = {k: self.split(r.get("title")) for k, r in items}
+        self.price = {k: r.get("min_price") or 0 for k, r in items}
+        self.by_word = defaultdict(list)
+        for k, ws in self.words.items():
+            for w in ws:
+                self.by_word[w].append(k)
+        self.weight = {w: math.log(len(items) / len(ks)) ** 2 for w, ks in self.by_word.items()}
+        self.norm = {k: math.sqrt(sum(self.weight[w] for w in ws)) for k, ws in self.words.items()}
+
+    @staticmethod
+    def split(title: str | None) -> set[str]:
+        """Mots du titre, et les références sans leur taille : « OLED55C6 » et « OLED65C6 » ont « oled#c6 » en commun."""
+        ws = set(brand_key(title).split())
+        return ws | {re.sub(r"\d{2}(?=[a-z])", "#", w, count=1) for w in ws if len(w) >= 5}
+
+    def closest(self, title: str | None, price: float | None, n: int, skip: set) -> list[str]:
+        ws = self.split(title)
+        rough = defaultdict(float)
+        for w in ws:
+            ks = self.by_word.get(w, ())
+            if len(ks) <= self.COMMON:
+                for k in ks:
+                    rough[k] += self.weight[w]
+
+        def score(k: str) -> float:
+            common = sum(self.weight[w] for w in ws & self.words[k])
+            gap = abs(math.log(price / self.price[k])) if price and self.price[k] else 1.0
+            return common / (self.norm[k] or 1) * math.exp(-0.7 * gap)
+        found = sorted(((score(k), k) for k in heapq.nlargest(40, rough, key=rough.get) if k not in skip), reverse=True)
+        return [k for sc, k in found[:n] if sc > 0]
+
+
 def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dict, run_start: str) -> None:
     """Ajoute à chaque fiche (prod["doc"]) les données de sa page : r, s, a (voir PAGE_FIELDS)."""
     eff = {}                                                   # (marché, clé) → (rayon, sous-rayon) de la base si connus
@@ -744,13 +785,17 @@ def embed_page_data(products: dict, existing: dict, slug_of: dict, rayon_of: dic
                     by_sous[(ray, sous)].append((r[RANK_COL], k))
         for lst in (*by_rayon.values(), *by_sous.values()):
             lst.sort()
+        near = {}                                              # (rayon, sous-rayon) → Neighbours, calculé à la demande
         for k, p in prods.items():
             r = p["row"]
             ray, sous = eff[(m, k)]
             similar = []
             if ray and ray != "autres" and r.get(RANK_COL) is not None:
+                if (ray, sous) not in near:
+                    near[(ray, sous)] = Neighbours([(x, prods[x]["row"]) for _, x in (by_sous.get((ray, sous), []) if sous else by_rayon.get(ray, []))])
+                similar = near[(ray, sous)].closest(r.get("title"), r.get("min_price"), SIMILAR_CLOSE, {k})
                 if sous:
-                    similar = ring(by_sous.get((ray, sous), []), r[RANK_COL], SIMILAR_N, {k})
+                    similar += ring(by_sous.get((ray, sous), []), r[RANK_COL], SIMILAR_N - len(similar), {k, *similar})
                 if len(similar) < SIMILAR_N:
                     similar += ring(by_rayon.get(ray, []), r[RANK_COL], SIMILAR_N - len(similar), {k, *similar})
             p["doc"]["r"] = {**page_row(r), "slug": slug_of.get((m, k)) or slugify_title(r.get("title") or ""), "rayon": ray,
@@ -1584,15 +1629,18 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
         urls.extend((url, None) for url in sitemap_subcategories(base, subs))
         urls = [(u, None if u.endswith("/a-propos") else now[:10]) for u, _ in urls]      # refaites chaque nuit avec les prix du jour
         pages.update((u, d) for u, d in urls if "/moins-de-" not in u)                     # tranches de prix : trop changeantes
-        last = ""
+        prods, last = [], ""
         while True:
-            rows = tp._sb("GET", f"products_ean?select=ean,slug,updated_at&market=eq.{view}&merchants_count=gte.2&offers_count=gt.0"
+            rows = tp._sb("GET", f"products_ean?select=ean,slug,updated_at,merchants_count,mix&market=eq.{view}&merchants_count=gte.2&offers_count=gt.0"
                                  f"&ean=gt.{last}&order=ean&limit=1000") or []
-            urls += [(f"{base}/prix/{(r['slug'] + '-') if r['slug'] else ''}{r['ean']}",
-                      (r["updated_at"] or "")[:10] or None) for r in rows]
+            prods += rows
             if len(rows) < 1000:
                 break
             last = rows[-1]["ean"]
+        # 22/12 : trois boutiques et plus d'abord, puis ordre des rayons (avant, ordre des codes-barres). ChatGPT ouvre en un
+        # mois 15 fiches sur 100 à trois boutiques, 5 à deux ; un robot n'en lit que quelques centaines par jour.
+        prods.sort(key=lambda r: (-min(r["merchants_count"], 3), r["mix"] is None, r["mix"] or 0))
+        urls += [(f"{base}/prix/{(r['slug'] + '-') if r['slug'] else ''}{r['ean']}", (r["updated_at"] or "")[:10] or None) for r in prods]
         unique = list(dict(urls).items())
         for part, offset in enumerate(range(0, len(unique), 50_000), 1):
             name = view if part == 1 else f"{view}-{part}"
