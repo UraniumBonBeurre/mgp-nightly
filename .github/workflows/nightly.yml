@@ -40,7 +40,7 @@ jobs:
       - name: Check only
         if: inputs.check
         run: |
-          python3 -c "import catalog_sync, track_prices; import sys; sys.path.insert(0, 'scripts'); import awin_sync, awin_promotions, awin_commissions, classify_categories, classify_rayons, ship_zones, forecast, demand, pin_visuals"
+          python3 -c "import catalog_sync, track_prices; import sys; sys.path.insert(0, 'scripts'); import awin_sync, awin_promotions, awin_commissions, classify_categories, classify_rayons, ship_zones, forecast, demand, pin_visuals, site_check"
           for k in NEXT_PUBLIC_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY AWIN_PRODUCTDATA_KEY AWIN_API_TOKEN AWIN_PUBLISHER_ID R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET_NAME GOOGLE_AI_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
             [ -n "${!k}" ] || { echo "secret manquant : $k"; exit 1; }
           done
@@ -199,6 +199,21 @@ jobs:
         env:
           AWIN_API_TOKEN: ${{ secrets.AWIN_API_TOKEN }}
           AWIN_PUBLISHER_ID: ${{ secrets.AWIN_PUBLISHER_ID }}
+
+      # Nos prix face à ceux des pages des boutiques, le lundi (scripts/site_check.py, quelques minutes) : nouveaux écarts
+      # signalés sur Telegram. Jamais en échec : le relevé n'en dépend pas.
+      - name: Shop pages check (Mondays)
+        if: ${{ always() && !inputs.check }}
+        run: |
+          [ "$(date -u +%u)" = 1 ] || exit 0
+          timeout 1500 python3 scripts/site_check.py > out.log 2>&1 || tail -n 20 out.log
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
 
       # Accueil et bons plans de chaque pays relus une fois : ils prennent quelques secondes à construire, et le premier lecteur du
       # matin (souvent ChatGPT) recevait la copie de la veille. Jamais en échec : la page se refait de toute façon à la lecture.

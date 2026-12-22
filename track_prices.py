@@ -75,7 +75,9 @@ CORE_ADVERTISERS = {12665, 7735, 6901}       # Fnac, Darty, Rue du Commerce : fl
 # français de codes numériques), 21/11. El Corte Inglés (13075), ignoré faute de marché espagnol, repris le 21/11.
 # 22/12 : blitec.de (15079) ne vend qu'aux professionnels, écoles et administrations (« Nur für Gewerbe, Schulen & Behörden ») ;
 # il passait pour le moins cher sur 363 fiches françaises. Dean Morris Cards (28517) : toutes ses pages produit renvoient 404.
-SKIP_ADVERTISERS = {127361, 15079, 28517}
+# Prix du flux plus bas que ceux du site : Watch Enclave (122382, 143 £ pour 249 £), Olight FR (20930) et Scento (131715), -10 %.
+# À reprendre si leur flux redevient juste ; les nouveaux cas sont signalés le lundi par scripts/site_check.py.
+SKIP_ADVERTISERS = {127361, 15079, 28517, 122382, 20930, 131715}
 ONLY_FEEDS = {26009: {110451}}               # AliExpress : flux « Bestsellers » seulement
 SKIP_FEED_NAME = re.compile(r"test|livre|libro|book|\bold\b|occasion", re.IGNORECASE)
 # Un marché = une devise + une langue. En euros, la langue du flux départage France et Allemagne.
