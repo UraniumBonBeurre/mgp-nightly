@@ -1495,9 +1495,11 @@ def sitemap_body(urls: list[tuple[str, str | None]]) -> bytes:
 
 
 def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
-    """R2 : publier les fichiers par vue puis, en dernier, leur index."""
+    """R2 : publier les fichiers par vue puis, en dernier, leur index. pages.xml (22/12) réunit guides, marques, modèles,
+    comparaisons et rayons de toutes les vues ; il est aussi annoncé dans robots.txt (worker/src/api.ts). Perdues parmi 116 000
+    fiches et sans date, ces pages avaient été lues 3 fois par Google en 24 jours, contre 32 000 lectures de fiches."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    counts, names = {}, []
+    counts, names, pages = {}, ["pages"], {}
     if extra is None:                  # --sitemaps-only : pages éditoriales d'après les index écrits dans R2
         extra = defaultdict(list)
         for view in SITEMAP_VIEWS:
@@ -1528,6 +1530,8 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
                 urls.append((f"{base}/rayon/{r['slug']}", None))
         subs = tp._sb("GET", f"sous_rayon_stats?select=rayon,sous_rayon,products&market=eq.{view}") or []
         urls.extend((url, None) for url in sitemap_subcategories(base, subs))
+        urls = [(u, None if u.endswith("/a-propos") else now[:10]) for u, _ in urls]      # refaites chaque nuit avec les prix du jour
+        pages.update((u, d) for u, d in urls if "/moins-de-" not in u)                     # tranches de prix : trop changeantes
         last = ""
         while True:
             rows = tp._sb("GET", f"products_ean?select=ean,slug,updated_at&market=eq.{view}&merchants_count=gte.2&offers_count=gt.0"
@@ -1546,6 +1550,8 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
                           ContentType="application/xml; charset=utf-8", CacheControl="public, max-age=3600")
             names.append(name)
         counts[view] = len(unique)
+    s3.put_object(Bucket=R2_BUCKET_NAME, Key=f"{SITEMAP_PREFIX}/pages.xml", Body=sitemap_body(list(pages.items())),
+                  ContentType="application/xml; charset=utf-8", CacheControl="public, max-age=3600")
     index = ('<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
              + "".join(f"<sitemap><loc>{SITE}/{SITEMAP_PREFIX}/{v}.xml</loc><lastmod>{now}</lastmod></sitemap>\n" for v in names)
              + "</sitemapindex>\n")
