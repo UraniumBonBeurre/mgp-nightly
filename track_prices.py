@@ -71,8 +71,8 @@ PERIMETER = (
 
 # Places de marché de ces trois enseignes (22/12) : 5,8 millions de lignes, laissées de côté au départ faute de place en base ; les
 # offres sont depuis dans R2. ChatGPT retient le prix le plus bas, vendeurs tiers compris (essai du 19/12). Lignes neuves
-# dont le code-barres est vendu par une boutique du catalogue seulement (download_feed, only) ; prix invraisemblables
-# écartés par catalog_sync.build_product. Commission : 3 % chez Darty et Fnac, taux du rayon chez Rue du Commerce.
+# dont le code-barres est vendu par une boutique du catalogue, ou que deux enseignes proposent (catalog_sync.worth_alone) ;
+# prix invraisemblables écartés par catalog_sync.build_product. Commission : 3 % chez Darty et Fnac, taux du rayon chez Rue du Commerce.
 MP = "-mp"                                       # fin de merchant_key : « darty-fr-mp », même enseigne que « darty-fr »
 MARKETPLACES = tuple(
     Feed(fid, key + MP, mid, merchant_name=f"{name} Marketplace", marketplace=True)
@@ -89,7 +89,8 @@ CORE_ADVERTISERS = {12665, 7735, 6901}       # Fnac, Darty, Rue du Commerce : fl
 # il passait pour le moins cher sur 363 fiches françaises. Dean Morris Cards (28517) : toutes ses pages produit renvoient 404.
 # Prix du flux plus bas que ceux du site : Watch Enclave (122382, 143 £ pour 249 £), Olight FR (20930) et Scento (131715), -10 %.
 # À reprendre si leur flux redevient juste ; les nouveaux cas sont signalés le lundi par scripts/site_check.py.
-SKIP_ADVERTISERS = {127361, 15079, 28517, 122382, 20930, 131715}
+# Body Body (125338) : boutique pour adultes, 566 produits sur /us sous « Health & Beauty » et « Lifestyle>BDSM ».
+SKIP_ADVERTISERS = {127361, 15079, 28517, 122382, 20930, 131715, 125338}
 ONLY_FEEDS = {26009: {110451}}               # AliExpress : flux « Bestsellers » seulement
 SKIP_FEED_NAME = re.compile(r"test|livre|libro|book|\bold\b|occasion", re.IGNORECASE)
 # Un marché = une devise + une langue. En euros, la langue du flux départage France et Allemagne.
@@ -217,7 +218,7 @@ PRICE_MAX = Decimal("500000")
 # fiches et en page de marque) : pas de marque.
 NO_BRAND = {"none", "na", "n a", "nd", "n d", "null", "nil", "undefined", "unknown", "unbranded", "generic", "generique",
             "other", "others", "autre", "autres", "divers", "no brand", "nobrand", "sans marque", "not applicable",
-            "does not apply", "brand", "marque", "0", "x"}
+            "does not apply", "brand", "marque", "0", "x", "non communique", "non renseigne"}
 
 
 def clean_brand(raw: str | None) -> str | None:
@@ -249,18 +250,18 @@ NOT_A_PRODUCT = re.compile(r"\b(shipping|package|delivery|order|parcel)\s+(prote
 ADULT_CATEGORY = re.compile(
     r"(^|[>/|]\s*)(intimate|intimate play|lubricant & gels|cream, gel & oils)\s*$|\bsex[ -]?toys?\b|\bsextoys?\b"
     r"|\bjouets? (sexuels?|erotiques?)\b|\berotik\w*|\berotic\w*|\berotique|\badult toys?\b|sexspielzeug"
-    r"|giocattoli (erotici|sessuali)|juguetes (eroticos|sexuales)|\bsex ?shop\b")
+    r"|giocattoli (erotici|sessuali)|juguetes (eroticos|sexuales)|\bsex ?shop\b|\bbdsm\b")
 ADULT_NAME = re.compile(
     r"\b(sex[ -]?toys?|sextoys?|sex ?shop|jouets? (sexuels?|erotiques?)|vibromasseurs?|vibratori|vibradores?"
     r"|(?<!concrete )(?<!poker )(?<!beton )vibrators?(?! motor)|vibrating (cock )?(rings?|pant(y|ies)|eggs?|bullets?|plugs?|lip balm|mascara)"
     r"|dildos?|godes?|godemiches?|butt[ -]?plugs?|anal[ -](plugs?|beads?|sprays?|lubes?|lubricants?|toys?|serums?|creams?|douches?)"
-    r"|plugs? anal(es)?|penis(es)?|peniens?|penienne?s?|cock[ -]?rings?|ball stretchers?|masturb\w*|(egg|super|penis) strokers?"
+    r"|plugs? anale?s?|anal exxtreme|penis(es)?|peniens?|penienne?s?|cock[ -]?rings?|ball stretchers?|masturb\w*|(egg|super|penis) strokers?"
     r"|vibratore|vibratrice|sex machines?|macchina del sesso|love botz|vibe republic"
-    r"|fleshlight|strap[ -]?ons?|bondage|bdsm|fetish\w*|erotic|erotique|erotisch\w*|erotici|eroticos?|kamasutra|clitor\w*"
+    r"|fleshlight|strap[ -]?ons?|bondage|bdsm|fetish\w*|erotic|erotique|erotisch\w*|erotici|erotiche|eroticos?|kamasutra|clitor\w*"
     r"|g[ -]?spot|point g|boules? de geisha|love (eggs?|balls?)|nipple clamps?|fisting|delay (gels?|sprays?|creams?)|sex ?dolls?"
     r"|poupees? (gonflables?|sexuelles?)|gliding cream|toy cleaner"
     r"|(intimate|personal|water[ -]?based|silicone[ -]?based|warming|flavou?red) (lubricants?|lubes?)|lubrifiants? (intimes?|a base d.eau)"
-    r"|satisfyer|womanizer|easytoys|easyglide|pjur|screaming o|joydivision|shunga|bijoux indiscrets|oxballs|we[ -]?vibe|svakom"
+    r"|satisfyer|womanizer|easytoys|easyglide|pjur|screaming o|joydivision|shunga|bijoux indiscrets|sex & mischief|slow sex|oxballs|we[ -]?vibe|svakom"
     r"|sliquid|system jo|lovehoney|ohmyg|pipedream|boners|blowyo|lelo"
     r"|fifty shades of grey (handcuffs|pelvic\w*|vibrat\w*|floggers?|blindfolds?))\b")
 CONDOM = re.compile(r"\b(condoms?|preservatifs?|kondome?|preservativi|preservativos?)\b")
@@ -392,13 +393,26 @@ def feed_eans(feed: Feed) -> set[str]:
     return out
 
 
+def marketplace_rows(feed: Feed):
+    """Lignes d'une place de marché (code-barres, ligne) : articles neufs, vendeurs de seconde main écartés."""
+    url = (f"https://productdata.awin.com/datafeed/download/apikey/{AWIN_PRODUCTDATA_KEY}/fid/{feed.feed_id}"
+           f"/format/csv/language/{feed.language}/delimiter/%2C/compression/gzip/adultcontent/1"
+           f"/columns/{quote(MARKETPLACE_COLUMNS, safe='')}/")
+    with urllib.request.urlopen(url, timeout=300) as resp:
+        for row in csv.DictReader(io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8", errors="replace")):
+            if (row["condition"] == "new" and not USED_SELLER.search(row["custom_4"] or "")
+                    and not REFURBISHED_NAME.search(row["product_name"] or "")
+                    and (ean := normalize_ean(row["ean"]) or normalize_ean(row["product_GTIN"]))):
+                yield ean, row
+
+
 def download_feed(feed: Feed, prefer: frozenset | set = frozenset(), keep: frozenset | set = frozenset(),
                   only: frozenset | set = frozenset()) -> dict[str, dict]:
     """only : codes-barres gardés d'une place de marché (les autres lignes ne sont pas analysées)."""
     url = (
         f"https://productdata.awin.com/datafeed/download/apikey/{AWIN_PRODUCTDATA_KEY}"
         f"/fid/{feed.feed_id}/format/csv/language/{feed.language}/delimiter/%2C/compression/gzip"
-        f"/adultcontent/1/columns/{quote(MARKETPLACE_COLUMNS if feed.marketplace else FEED_COLUMNS, safe='')}/"
+        f"/adultcontent/1/columns/{quote(FEED_COLUMNS, safe='')}/"
     )
     offers: dict[str, dict] = {}
     if rakuten.is_rakuten(feed.awin_mid):           # annonceur Rakuten : lignes aux colonnes Awin (rakuten.py)
@@ -406,14 +420,14 @@ def download_feed(feed: Feed, prefer: frozenset | set = frozenset(), keep: froze
             o = row_to_offer(row, feed)
             if o:
                 offers[o["aw_product_id"]] = o
+    elif feed.marketplace:
+        for ean, row in marketplace_rows(feed):
+            if ean in only and (o := row_to_offer(row, feed)):
+                offers[o["aw_product_id"]] = o
     else:
         with urllib.request.urlopen(url, timeout=300) as resp:
             reader = csv.DictReader(io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8", errors="replace"))
             for row in reader:
-                if feed.marketplace and (row["condition"] != "new" or USED_SELLER.search(row["custom_4"] or "")
-                                         or REFURBISHED_NAME.search(row["product_name"] or "")
-                                         or (normalize_ean(row["ean"]) or normalize_ean(row["product_GTIN"])) not in only):
-                    continue
                 o = row_to_offer(row, feed)
                 if o:
                     offers[o["aw_product_id"]] = o

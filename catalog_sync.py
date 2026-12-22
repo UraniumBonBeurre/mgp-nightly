@@ -918,6 +918,11 @@ def barometer(offers: list, today: str) -> dict | None:
             "rayons": by(rows, lambda x: x[0]), "rayons_week": by(week, lambda x: x[0]), "sous": sous, "from": first, "lines": lines}
 
 
+def shop_count(rows) -> int:
+    """Boutiques les moins chères d'une liste de produits ; une enseigne et ses vendeurs tiers (« Fnac Marketplace ») comptent pour une."""
+    return len({r["best_merchant"].removesuffix(" Marketplace") for r in rows if r.get("best_merchant")})
+
+
 def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dict, today: str) -> tuple[dict, dict]:
     """R2 (clé → contenu) des guides, marques et prix les plus bas ; et adresses à ajouter au plan du site, par marché.
     Marque aussi les fiches (doc r.guide, r.brand_slug) pour leurs liens vers ces pages."""
@@ -947,7 +952,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             prices = sorted(r["min_price"] for r in rows)
             gaps = [k for k in keys if (ok[k]["row"].get("merchants_count") or 0) >= 2 and ok[k]["row"].get("max_price")]
             drops = [k for k in keys if ok[k]["row"].get("drop_pct") and (ok[k]["row"].get("price_changed_at") or "") >= since]
-            return {"n": len(keys), "merchants": len({r.get("best_merchant") for r in rows if r.get("best_merchant")}),
+            return {"n": len(keys), "merchants": shop_count(rows),
                     "median": prices[len(prices) // 2], "min": item(min(keys, key=lambda k: (ok[k]["row"]["min_price"], mix(k)))),
                     "gap": item(max(gaps, key=lambda k: ok[k]["row"]["max_price"] - ok[k]["row"]["min_price"])) if gaps else None,
                     "drop": item(max(drops, key=lambda k: ok[k]["row"]["drop_pct"])) if drops else None,
@@ -1039,7 +1044,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             mindex[slug] = {"name": name, "n": len(keys), "min": ok[keys[0]]["row"]["min_price"], "rayon": ray}
             mbuckets[hashlib.sha1(slug.encode()).hexdigest()[0]][slug] = {
                 "name": name, "brand": ok[keys[0]]["row"].get("brand"), "rayon": ray, "n": len(keys), "min": item(keys[0]), "variants": variants,
-                "merchants": len({ok[k]["row"].get("best_merchant") for k in keys if ok[k]["row"].get("best_merchant")})}
+                "merchants": shop_count(ok[k]["row"] for k in keys)}
             for k in keys:
                 prods[k]["doc"].setdefault("r", {}).update({"model_slug": slug, "model_name": name})
         for h, data in mbuckets.items():
@@ -1108,8 +1113,9 @@ def retired_record(doc: dict, prev: dict, today: str) -> dict | None:
     """Fiche gardée d'un produit passé en rupture chez toutes les boutiques (05/12) : ce qu'affiche
     worker/src/unavailable.ts (nom, image, dernières offres et historique, liens modèle et marque ; produits similaires
     relus au prix du jour par le Worker). Avant, la page renvoyait 404 : 11 fiches où ChatGPT envoyait des visiteurs
-    (Floor One F25 Ace, RTX 5080…, vidées après le Black Friday) avaient disparu en deux semaines. None sans offre."""
-    offers = [{k: o[k] for k in RETIRED_OFFER_KEYS if k in o} for o in doc.get("o") or []]
+    (Floor One F25 Ace, RTX 5080…, vidées après le Black Friday) avaient disparu en deux semaines. None sans offre, ou
+    si seule une boutique écartée (track_prices.SKIP_ADVERTISERS : prix faux, produits pour adultes) le vendait."""
+    offers = [{k: o[k] for k in RETIRED_OFFER_KEYS if k in o} for o in doc.get("o") or [] if o.get("a") not in tp.SKIP_ADVERTISERS]
     if not offers or not prev.get("slug"):
         return None
     r = doc.get("r") or {}
@@ -1270,16 +1276,31 @@ def feed_title_fixer(names: list[str]):
 
 
 MP_RANGE = (0.6, 1.3)            # vendeur tiers : prix entre 60 % et 130 % du prix neuf de référence (occasion, import, prix gonflé)
+THIRD_MIN_PRICE = 50
+_NOT_ALONE = re.compile(r"pi[èe]ces? d[ée]tach|^\s*(vinyles?|musique audio|cd|dvd|blu-?ray)\b", re.IGNORECASE)
+
+
+def worth_alone(price, title: str | None, category: str | None, image: str | None) -> bool:
+    """Produit que seuls des vendeurs tiers proposent (22/12) : gardé à partir de 50 €, avec photo, ni pièce détachée, ni accessoire, ni
+    disque. Mesuré en France sur 30 jours : ChatGPT ouvre 0,4 fiche sur 100 à une boutique, 5 à deux et 15 à trois ; 1,5 sous 50 €, 5 à
+    13 au-dessus. Sans ce tri, le relevé ajoutait 4 451 CD et vinyles et 3 083 produits à moins de 50 €."""
+    return (price or 0) >= THIRD_MIN_PRICE and bool(image) and not _NOT_ALONE.search(category or "") and not is_accessory(title, category)
+
+
+def seller_key(name: str) -> str:
+    """« Atlanpolis FR » (Fnac) et « Atlanpolis France » (Darty) : un seul vendeur, qui ne se confirme pas lui-même."""
+    return re.sub(r"(france|fr|com|store|shop|srl|sarl|sas)$", "", re.sub(r"[^a-z0-9]", "", tp.fold(name)))
 
 
 def trim_marketplace(offers: list[dict]) -> list[dict]:
     """Offres sans celles des vendeurs tiers (« mp », track_prices.MARKETPLACES) dont le prix est invraisemblable (MP_RANGE).
-    Référence : l'offre neuve la moins chère d'une boutique ; à défaut (épuisé partout), le deuxième prix parmi les places de
-    marché : il en faut deux d'accord. Un produit vendu seulement reconditionné par les boutiques reste tel quel.
+    Référence : l'offre neuve la moins chère d'une boutique ; à défaut (épuisé partout, ou jamais vendu par elles), le deuxième prix
+    parmi les places de marché : il en faut deux d'accord, de deux vendeurs différents, pour un produit qui en vaut la peine
+    (worth_alone). Un produit vendu seulement reconditionné par les boutiques reste tel quel.
     Vendeur déjà sur la fiche avec sa propre offre (Darty, 1foDiscount vendent aussi sur Fnac) : écarté, c'est la même boutique."""
     shops = [o for o in offers if "mp" not in o]
-    own = {o["n"].lower() for o in shops if o["c"] == "new"}
-    third = sorted((o for o in offers if "mp" in o and o["mp"].lower() not in own), key=lambda o: o["p"])
+    own = {seller_key(o["n"]) for o in shops if o["c"] == "new"}
+    third = sorted((o for o in offers if "mp" in o and seller_key(o["mp"]) not in own), key=lambda o: o["p"])
     if not third:
         return shops
     fresh = [o["p"] for o in shops if o["c"] == "new"]
@@ -1287,7 +1308,9 @@ def trim_marketplace(offers: list[dict]) -> list[dict]:
         return shops
     ref = min(fresh) if fresh else third[1]["p"]
     kept = [o for o in third if MP_RANGE[0] * ref <= o["p"] <= MP_RANGE[1] * ref]
-    return shops + (kept if fresh or len(kept) >= 2 else [])
+    if not fresh and len({seller_key(o["mp"]) for o in kept if worth_alone(o["p"], o["t"], o["cat"], o["i"])}) < 2:
+        return shops
+    return shops + kept
 
 
 def build_product(key: str, offers: list[dict], today: str, market: str = "fr") -> dict | None:
@@ -1319,9 +1342,9 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
     # Titre : le plus complet des offres neuves (à égalité, celui de la moins chère)
     # Offres d'une boutique d'un autre pays (A, « ext ») : leur titre n'est pris qu'à défaut (autre langue).
     # Titre coupé par la boutique (feed_title_fixer) : pris seulement à défaut d'un titre entier.
-    # Vendeur tiers (« mp ») : titre, marque, catégorie et photo de l'enseigne d'abord.
+    # Vendeur tiers (« mp ») : titre, marque, catégorie et photo de l'enseigne d'abord ; sans elle, ceux de l'offre au meilleur titre.
     pick = max(new, key=lambda o: ("mp" not in o, not o.get("ext"), not o.get("tc"), title_score(o["t"], o["b"]), -o["p"]))
-    face = next((o for o in new if "mp" not in o), best)
+    face = next((o for o in new if "mp" not in o), pick)
     title = tidy_title(pick["t"] or best["t"] or "", pick["b"] or face["b"])
     if refurb_only and not _REFURB_WORD.search(title):
         title = f"{title} ({REFURB_LABEL.get(market, REFURB_LABEL['uk'])})"
@@ -1691,10 +1714,32 @@ def main():
                 for e in eans:
                     owners[m][e].add(f.merchant_key)
     prefer = {m: frozenset(e for e, who in d.items() if len(who) >= 2) for m, d in owners.items()}
-    # Places de marché : codes-barres vendus par une boutique en France, ou qui l'étaient chez une enseigne depuis moins de 30 jours
-    # (épuisés chez elle, encore vendus par des tiers).
-    sought = frozenset(owners["fr"]) | {v["k"] for f in tp.PERIMETER for v in (r2_get_json(f"{PREFIX}/state/{f.feed_id}.json.gz") or {}).values()}
+    # Places de marché : codes-barres vendus par une boutique en France, ou relevés depuis moins de 30 jours chez une enseigne ou ses
+    # vendeurs tiers (épuisés ou jamais vendus chez elle)…
+    sought = frozenset(owners["fr"]) | {v["k"] for f in tp.PERIMETER + tp.MARKETPLACES
+                                        for v in (r2_get_json(f"{PREFIX}/state/{f.feed_id}.json.gz") or {}).values()}
     del owners
+
+    # … et produits demandés que deux enseignes au moins ne proposent que par leurs vendeurs tiers.
+    demand = load_demand()
+    brands = {b for b, w in demand.get("brand", {}).get("fr", {}).items() if w >= 1}
+
+    def thirds_of(feed):
+        try:
+            return feed, {ean for ean, r in tp.marketplace_rows(feed) if brand_key(r["brand_name"]) in brands
+                          and worth_alone(tp.parse_price(r["search_price"]), r["product_name"], r["merchant_category"], r["merchant_image_url"])}
+        except Exception as e:  # noqa: BLE001 — les produits déjà trouvés restent (état R2), les nouveaux attendront demain
+            print(f"  (vendeurs tiers du flux {feed.feed_id} illisibles : {str(e)[:120]})")
+            return feed, set()
+    thirds: dict[str, set] = defaultdict(set)
+    with ThreadPoolExecutor(max_workers=4) as ep:
+        for f, eans in ep.map(thirds_of, [f for f in feeds if f.marketplace]):
+            for e in eans:
+                thirds[e].add(f.awin_mid)
+    found = {e for e, shops in thirds.items() if len(shops) >= 2} - sought
+    print(f"Vendeurs tiers : {len(sought)} codes-barres suivis, {len(found)} produits demandés en plus")
+    sought |= found
+    del thirds, found
     print("Produits comparables (EAN chez ≥ 2 boutiques) :", {m: len(v) for m, v in prefer.items()})
 
     def fetch(feed):
@@ -1813,7 +1858,6 @@ def main():
     # Valeur de chaque produit (commission attendue × demande du rayon) : taux de la boutique la moins chère pour le
     # rayon du produit (merchant_rayon_rates, scripts/awin_commissions.py), prix converti en euros.
     rates_by_rayon, rates_default = load_rates()
-    demand = load_demand()
     eur = {m: 1 / (fx.get(MARKET_CURRENCY[m]) or 1) for m in products} if (fx := ecb_rates()) else {m: 1.0 for m in products}
     value, rank_value, rayon_of, mid_of, div_keys = {}, {}, {}, {}, {}
     stale_cut = (datetime.fromisoformat(today) - timedelta(days=tp.STALE_FEED_DAYS)).date().isoformat()

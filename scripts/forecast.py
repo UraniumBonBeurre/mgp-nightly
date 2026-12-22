@@ -532,11 +532,11 @@ def main():
         sale[m] = per_sale({**DEFAULT_KPI, **{x: v for x, v in k.items() if v is not None}}, rates.get(cur, 1.0))
         approval[m] = float(k.get("approval_pct") or DEFAULT_KPI["approval_pct"])
     # Produits cliqués : prix (index du catalogue) et taux de la boutique pour leur rayon
-    clicked = defaultdict(list)                                   # boutique → [(marché, produit)]
+    clicked = defaultdict(list)                                   # boutique → [(marché, produit, vendeur tiers)]
     for mk, days_ in clicks_by_merchant.items():
         if mid_of.get(mk) in sale:
-            clicked[mid_of[mk]] += [(mkt, e) for _, mkt, e in days_ if mkt and e]
-    keys = {(mkt, e) for v in clicked.values() for mkt, e in v}
+            clicked[mid_of[mk]] += [(mkt, e, mk.endswith("-mp")) for _, mkt, e in days_ if mkt and e]
+    keys = {(mkt, e) for v in clicked.values() for mkt, e, _ in v}
     prod = {}
     for mkt in {k[0] for k in keys}:
         eans = sorted(e for m2, e in keys if m2 == mkt)
@@ -548,12 +548,14 @@ def main():
         for r in sb("GET", f"merchant_rayon_rates?select=awin_mid,rayon,pct&awin_mid=in.({','.join(map(str, clicked))})") or []:
             if r["pct"] is not None:
                 rr[r["awin_mid"]][r["rayon"]] = float(r["pct"])
+    third = {r["awin_mid"]: float(r["pct"]) for r in sb("GET", "merchant_commissions?select=awin_mid,pct&pct=not.is.null"
+                                                       "&group_code=in.(MARKETPLACE,NON_ADH_MARKETPLACE)") or []}
     adjust = {}
     for m, items in clicked.items():
         products = []
-        for mkt, e in items:
+        for mkt, e, mp in items:
             p = prod.get((mkt, e))
-            pct = rr[m].get((p or {}).get("rayon") or "autres") if p else None
+            pct = (third.get(m) if mp else None) or rr[m].get((p or {}).get("rayon") or "autres") if p else None
             if p and p.get("min_price") and pct:
                 eur_price = float(p["min_price"]) / rates.get(MARKET_CURRENCY.get(mkt, "EUR"), 1.0)
                 products.append((eur_price / (1 + VAT.get(mkt, 0.2)), pct))
