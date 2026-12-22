@@ -767,6 +767,27 @@ def price_bands(prices: list[float]) -> list[int]:
     return out
 
 
+FACET_MAX = 40
+
+
+def rayon_facets(rows: dict, place) -> dict:
+    """Filtres « Marque » et « Boutique » des pages de rayon (22/12) : rayon → { sous-rayon ou "" : {"b": marques, "s": boutiques} },
+    les FACET_MAX plus fournies avec leur nombre de produits. Calculés ici : aucune requête de plus à la base."""
+    count = defaultdict(lambda: defaultdict(lambda: {"b": defaultdict(lambda: defaultdict(int)), "s": defaultdict(lambda: defaultdict(int))}))
+    for k, r in rows.items():
+        ray, sous = place(k)
+        if not ray or ray == "autres":
+            continue
+        for part in {"", sous or ""}:
+            for kind, label in (("b", r.get("brand")), ("s", r.get("best_merchant"))):
+                label = (label or "").strip()
+                if label and not re.match(r"(?i)(non communiqu|none$|n/?a$|sans marque|unbranded|generic|générique)", label):
+                    count[ray][part][kind][label.lower()][label] += 1       # « DELL » et « Dell » comptés ensemble
+    top = lambda by: [[max(w, key=lambda x: (w[x], x != x.upper(), x)), sum(w.values())]
+                      for w in sorted(by.values(), key=lambda w: (-sum(w.values()), min(w)))[:FACET_MAX]]
+    return {ray: {part: {kind: top(by) for kind, by in kinds.items()} for part, kinds in parts.items()} for ray, parts in count.items()}
+
+
 def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dict, today: str) -> tuple[dict, dict]:
     """R2 (clé → contenu) des guides, marques et prix les plus bas ; et adresses à ajouter au plan du site, par marché.
     Marque aussi les fiches (doc r.guide, r.brand_slug) pour leurs liens vers ces pages."""
@@ -778,6 +799,9 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             return {**{f: r.get(f) for f in ITEM_FIELDS}, "ean": k, "slug": slug_of.get((m, k)) or slugify_title(r.get("title") or "")}
         ok = {k: p for k, p in prods.items() if p["row"].get("image_url") and p["row"].get("offers_count") and (p["row"].get("min_price") or 0) > 0}
         mix = lambda k: ok[k]["row"].get(RANK_COL) if ok[k]["row"].get(RANK_COL) is not None else 2 ** 28
+        # Guides et marques : produits comparés d'abord (22/12). 59 % des liens des pages de marque françaises menaient à une
+        # fiche à une seule boutique ; ChatGPT ouvre ces pages puis chacun de leurs liens.
+        compared_first = lambda k: ((ok[k]["row"].get("merchants_count") or 0) < 2, mix(k))
         groups, brands = defaultdict(list), defaultdict(list)
         for k, p in ok.items():
             e = existing.get((m, k)) or {}
@@ -802,7 +826,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         for (ray, sous), keys in groups.items():
             if len(keys) < GUIDE_MIN:
                 continue
-            keys.sort(key=mix)
+            keys.sort(key=compared_first)
             bands = price_bands([ok[k]["row"]["min_price"] for k in keys])
             g = {**summary(keys), "items": [item(k) for k in keys[:GUIDE_ITEMS]], "bands": {}}
             for t in bands:
@@ -826,7 +850,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
             slug = tp.slugify(name)
             if not slug or slug in bindex:
                 continue
-            keys.sort(key=mix)
+            keys.sort(key=compared_first)
             rayons = defaultdict(int)
             for k in keys:
                 e = existing.get((m, k)) or {}
@@ -840,6 +864,9 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         for h, data in buckets.items():
             files[f"pages/brands/{m}/{h}.json"] = {"date": today, "brands": data}
         files[f"pages/brands/{m}/index.json"] = {"date": today, "brands": bindex}
+
+        for ray, f in rayon_facets({k: ok[k]["row"] for k in ok}, lambda k: ((e := existing.get((m, k)) or {}).get("rayon") or rayon_of.get((m, k)), e.get("sous"))).items():
+            files[f"pages/facets/{m}/{ray}.json"] = f
 
         lows = [k for k in ok if ok[k]["row"].get("lowest_since") and ok[k]["row"].get("drop_pct")]
         lows.sort(key=lambda k: (-(ok[k]["row"]["drop_pct"] or 0), mix(k)))
@@ -1029,7 +1056,8 @@ def tidy_title(title: str, brand: str | None = None) -> str:
     - ® et ™ retirés (« DualSense® », « PS5™ ») ; espaces doublés, espace avant une virgule, parenthèses vides ;
     - titre tout en majuscules (« DAMASCUS HAIRMIST ») → mots de 4 lettres ou plus en minuscules (sigles gardés) ;
     - marque répétée en tête (« Samsung Samsung Galaxy… ») ;
-    - étiquettes internes de Rue du Commerce en fin de titre (« #DEFAULT », « #2POURCENT », 06/12)."""
+    - étiquettes internes de Rue du Commerce en fin de titre (« #DEFAULT », « #2POURCENT », 06/12) ;
+    - fin coupée par la boutique (« … Wi-Fi 6 ( », « … (802.11 », 22/12) : parenthèse jamais refermée, ponctuation finale."""
     t = re.sub(r"[™®]", " ", title)
     t = re.sub(r"\s#(?:DEFAULT|\d+POURCENT)\s*$", "", t)
     t = re.sub(r"\(\s*\)", " ", t)
@@ -1046,7 +1074,7 @@ def tidy_title(title: str, brand: str | None = None) -> str:
                      (w[0] + w[1:].lower() if "-" in w and w.replace("-", "").isalpha() else w) for w in t.split())
     if brand and len(brand) >= 2:
         t = re.sub(rf"^({re.escape(brand)})\s+\1\b", r"\1", t, flags=re.I)
-    return t
+    return re.sub(r"\s*[(\[][^)\]]{0,40}$", "", t).rstrip(" ,;:/&-") or t
 
 
 # Boutiques qui abîment leurs titres (26/11) : GamingKit (uk) coupe à 70 caractères et met des points à la place des
@@ -1642,9 +1670,11 @@ def main():
             same = prev and prev["sig"] == row_sig(prod["row"])
             if same and prev.get("mix") == prod["row"][RANK_COL] and not (args.bootstrap or args.reindex or args.full):
                 continue
-            row = {**prod["row"], "market": market, "updated_at": run_start, "_rank_only": bool(same)}
+            row = {**prod["row"], "market": market, "updated_at": run_start}
             row["slug"] = prev["slug"] if prev else slugify_title(row["title"])
             row["rayon"] = rayon_of[(market, key)]           # guess_rayon, calculé pour la sélection
+            # Seul le rang d'intérêt change : la date de mise à jour (sitemap, IndexNow) reste celle du dernier vrai changement
+            row["_rank_only"] = bool(same) and prev["rayon"] == row["rayon"] and not (args.bootstrap or args.reindex or args.full)
             rows.append(row)
     dirty_shards = defaultdict(set)
     for market, key in touched:
@@ -1953,18 +1983,22 @@ def upsert_index(rows: list[dict]):
     cols = ["market", "ean", "slug", "title", "brand", "category", "rayon", "image_url", "offers_count", "merchants_count",
             "min_price", "max_price", "old_price", "refurbished_min_price", "best_merchant", "deal_ok", "updated_at",
             "prev_price", "price_changed_at", "drop_pct", "lowest_since", RANK_COL]
+    real, ranks = [r for r in rows if not r["_rank_only"]], [r for r in rows if r["_rank_only"]]
     # Un envoi à la fois : en parallèle, les écritures ont saturé la base gratuite (incident du 15/11).
     # Lots de 200 et nouvelles tentatives : chaque ligne met à jour les index de recherche (fastupdate = off),
     # un lot de 500 a dépassé le délai de la passerelle (504) pendant la reconstruction du 16/11.
+    calls = [("products_ean?on_conflict=market,ean", [{c: r.get(c) for c in cols} for r in real[i:i + 200]],
+              "resolution=merge-duplicates,return=minimal") for i in range(0, len(real), 200)]
+    calls += [("rpc/set_mix", {"p_rows": [{c: r[c] for c in ("market", "ean", RANK_COL)} for r in ranks[i:i + 200]]}, "")
+              for i in range(0, len(ranks), 200)]
     pause = 0.3
-    for i in range(0, len(rows), 200):
+    for i, (path, body, prefer) in enumerate(calls):
         if i:
             time.sleep(pause)             # laisse respirer l'instance gratuite (incidents du 16/11)
-        batch = [{c: r.get(c) for c in cols} for r in rows[i:i + 200]]
         for attempt in range(4):
             try:
                 t0 = time.monotonic()
-                tp._sb("POST", "products_ean?on_conflict=market,ean", batch, prefer="resolution=merge-duplicates,return=minimal")
+                tp._sb("POST", path, body, prefer=prefer)
                 # Frein automatique : pause égale à la durée du dernier lot (au plus 30 s). Base lente → relevé plus lent.
                 pause = min(30.0, max(0.3, time.monotonic() - t0))
                 break
@@ -1972,7 +2006,7 @@ def upsert_index(rows: list[dict]):
                 if attempt == 3 or not any(f"→ {c}" in str(e) for c in (500, 502, 503, 504)):
                     raise
                 time.sleep(15 * (attempt + 1))
-    print(f"  index : {len(rows)} lignes envoyées")
+    print(f"  index : {len(rows)} lignes envoyées, dont {len(ranks)} pour leur seul rang d'intérêt")
 
 
 def zero_out(keys: list[tuple[str, str]], now: str):
