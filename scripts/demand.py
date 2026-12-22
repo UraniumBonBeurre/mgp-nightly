@@ -224,6 +224,8 @@ def main():
     for e in site:
         if e["type"] == "outbound" and e.get("ean") and e.get("market"):
             wanted[VIEW_MARKET.get(e["market"], e["market"])].add(e["ean"])
+    for a in get_all("price_alerts?select=market,ean&status=in.(active,pending)&order=id"):
+        wanted[a["market"]].add(a["ean"])          # sans ligne d'index, une alerte ne partirait jamais (elle dure 180 jours, WINDOW_DAYS 28)
     prod = {}
     for m, keys in wanted.items():
         keys = sorted(keys)
