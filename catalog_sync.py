@@ -1158,21 +1158,26 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
     title = tidy_title(pick["t"] or best["t"] or "", pick["b"] or best["b"])
     if refurb_only and not _REFURB_WORD.search(title):
         title = f"{title} ({REFURB_LABEL.get(market, REFURB_LABEL['uk'])})"
-    fresh = best["f"] is None or best["f"] >= (datetime.fromisoformat(today) - timedelta(days=STALE_DAYS)).date().isoformat()
+    # Prix barré gardé seulement s'il est crédible : ni boutique « toujours en promo », ni flux ancien. Avant le 22/12, il
+    # n'était écarté que des bons plans : AliExpress s'affichait à -53 % en moyenne, toute l'année.
+    stale = (datetime.fromisoformat(today) - timedelta(days=STALE_DAYS)).date().isoformat()
+
+    def crossed(o):
+        return o["o"] if o["o"] and not o.get("perpetual") and (o["f"] is None or o["f"] >= stale) else None
     refurb = [o["p"] for o in active if o["c"] == "refurbished"]
-    disc = round(100 * (1 - best["p"] / best["o"])) if best["o"] and best["o"] > best["p"] and not refurb_only else None
+    disc = bool(crossed(best) and best["o"] > best["p"] and not refurb_only)
     row = {
         "ean": key, "title": title, "brand": best["b"], "category": best["cat"], "image_url": best["i"],
         "offers_count": len(new), "merchants_count": len({o["m"] for o in new}),
         "min_price": best["p"], "max_price": max(o["p"] for o in new), "old_price": best["o"] if disc else None,
         "refurbished_min_price": min(refurb) if refurb else None, "best_merchant": best["n"],
-        "deal_ok": bool(disc and fresh and not best.get("perpetual")),
+        "deal_ok": disc,
         **price_trend(best["p"], best.get("h")),
     }
     doc = {
         "k": key, "t": title, "b": best["b"], "i": best["i"], "cat": best["cat"],
         "d": next((o["d"] for o in sorted(active, key=lambda o: (bool(o.get("ext")), o["p"])) if o.get("d")), None),
-        "o": [{"id": f"{o['m']}-{o['c'][0]}", "m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "op": o["o"],
+        "o": [{"id": f"{o['m']}-{o['c'][0]}", "m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "op": crossed(o),
                "c": o["c"], "u": o["u"], "f": o["f"], "h": o["h"], **({"sh": o["sh"]} if o.get("sh") is not None else {})}
               for o in sorted(active, key=lambda o: o["p"])],
     }
@@ -1371,7 +1376,9 @@ def write_sitemaps(extra: dict | None = None) -> dict[str, int]:
         base = f"{SITE}/{view}"
         # Une URL du sitemap doit être canonique, indexable et répondre sans redirection.
         urls = [(base, None), (f"{base}/bons-plans", None), (f"{base}/codes-promo", None),
-                (f"{base}/bons-plans-etranger", None)]
+                (f"{base}/bons-plans-etranger", None), (f"{base}/a-propos", None)]
+        if view == "fr" and now < "2027-02-02T23":      # soldes d'hiver (worker/src/soldes.ts), ensuite redirigée
+            urls.append((f"{base}/soldes", None))
         urls += [(u, None) for u in (extra or {}).get(view, [])]
         for r in tp._sb("POST", "rpc/rayon_counts", {"p_market": view}) or []:
             if (r.get("compared") or 0) > 0 and (r.get("products") or 0) >= 24 and r["slug"] != "autres":
@@ -1690,7 +1697,7 @@ def main():
             dirty_shards[market] |= {shard_of(k) for k in prods}
     # Tous les fragments réécrits d'après le catalogue (sans toucher à l'index) : sur demande, et chaque dimanche.
     # 20/11 : un passage interrompu avait laissé 11 % des fiches UK dans l'index mais absentes de leur fragment
-    # (404). ~16 000 écritures R2 par semaine, loin de la limite gratuite (1 million par mois).
+    # (404). Avec les nuits ordinaires : ~26 000 écritures R2 par jour, soit 80 % du million gratuit par mois (mesuré le 21/12).
     if args.all_shards or datetime.now(timezone.utc).weekday() == 6:
         every = {f"{i:03x}" for i in range(16 ** SHARD_HEX)}
         for market in products:

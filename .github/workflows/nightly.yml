@@ -200,6 +200,16 @@ jobs:
           AWIN_API_TOKEN: ${{ secrets.AWIN_API_TOKEN }}
           AWIN_PUBLISHER_ID: ${{ secrets.AWIN_PUBLISHER_ID }}
 
+      # Accueil et bons plans de chaque pays relus une fois : ils prennent quelques secondes à construire, et le premier lecteur du
+      # matin (souvent ChatGPT) recevait la copie de la veille. Jamais en échec : la page se refait de toute façon à la lecture.
+      - name: Warm up main pages
+        if: ${{ always() && !inputs.check }}
+        run: |
+          for v in fr en uk us de it es; do for p in "" /bons-plans; do
+            curl -s -o /dev/null --max-time 60 -w "%{http_code} $v$p\n" -A "Mozilla/5.0 (compatible; MyGoodPick-Watchdog)" -b mgp_owner=1 "https://mygoodpick.net/$v$p" || true
+            sleep 1
+          done; done
+
       - name: Alert on failure (Telegram)
         if: failure()
         # Message selon l'étape en échec (22/11 : un 503 des codes promo annoncé comme « relevé des prix échoué »)

@@ -32,8 +32,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import catalog_sync as cs  # noqa: E402
 
 MARKETS = {"fr": ("fr", "fr"), "uk": ("en", "gb"), "us": ("en", "us"), "de": ("de", "de"), "it": ("it", "it"), "es": ("es", "es")}
-MAX_QUERIES = 80            # modèles interrogés par marché (les plus fournis d'abord)
-MAX_DUELS = 40              # pages par marché
+MAX_QUERIES = 120           # modèles interrogés par marché (les plus fournis d'abord)
+# Garde-fou. 40 jusqu'au 22/12 : la France a 232 paires cherchées ; chaque nuit, les moins suggérées sortaient et leur adresse
+# répondait « introuvable » (« iPhone 18 Pro Max ou Galaxy S26 Ultra », ouverte par ChatGPT le 20/12, absente le 21).
+MAX_DUELS = 400
 KEEP_DAYS = 30              # une paire reste 30 jours après sa dernière suggestion
 PAUSE_S = 1.2
 # Noms de gamme assez connus pour être cherchés sans la marque (« iphone 17 », « galaxy s26 », « pixel 11 »)
