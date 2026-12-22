@@ -1002,7 +1002,7 @@ def editorial_pages(products: dict, existing: dict, slug_of: dict, rayon_of: dic
         try:
             baro = barometer([((e := existing.get((m, k)) or {}).get("rayon") or rayon_of.get((m, k)), e.get("sous"), o["m"],
                                " ".join(variant_key(p["row"].get("title")).split()[:6]), o["h"])
-                              for k, p in sorted(ok.items()) for o in p["doc"]["o"] if o["c"] == "new" and o.get("h")], today) if m in BARO_MARKETS else None
+                              for k, p in sorted(ok.items()) for o in p["doc"]["o"] if o["c"] == "new" and o.get("h") and "mp" not in o], today) if m in BARO_MARKETS else None
         except Exception as e:  # noqa: BLE001 — page en plus : elle ne doit jamais arrêter le relevé
             print(f"  ⚠ baromètre des prix non calculé ({m}) : {str(e)[:150]}")
         if baro:
@@ -1266,6 +1266,27 @@ def feed_title_fixer(names: list[str]):
     return fix
 
 
+MP_RANGE = (0.6, 1.3)            # vendeur tiers : prix entre 60 % et 130 % du prix neuf de référence (occasion, import, prix gonflé)
+
+
+def trim_marketplace(offers: list[dict]) -> list[dict]:
+    """Offres sans celles des vendeurs tiers (« mp », track_prices.MARKETPLACES) dont le prix est invraisemblable (MP_RANGE).
+    Référence : l'offre neuve la moins chère d'une boutique ; à défaut (épuisé partout), le deuxième prix parmi les places de
+    marché : il en faut deux d'accord. Un produit vendu seulement reconditionné par les boutiques reste tel quel.
+    Vendeur déjà sur la fiche avec sa propre offre (Darty, 1foDiscount vendent aussi sur Fnac) : écarté, c'est la même boutique."""
+    shops = [o for o in offers if "mp" not in o]
+    own = {o["n"].lower() for o in shops if o["c"] == "new"}
+    third = sorted((o for o in offers if "mp" in o and o["mp"].lower() not in own), key=lambda o: o["p"])
+    if not third:
+        return shops
+    fresh = [o["p"] for o in shops if o["c"] == "new"]
+    if not fresh and (shops or len(third) < 2):
+        return shops
+    ref = min(fresh) if fresh else third[1]["p"]
+    kept = [o for o in third if MP_RANGE[0] * ref <= o["p"] <= MP_RANGE[1] * ref]
+    return shops + (kept if fresh or len(kept) >= 2 else [])
+
+
 def build_product(key: str, offers: list[dict], today: str, market: str = "fr") -> dict | None:
     """Agrège les offres actives d'un produit : fiche (R2) et ligne d'index (Supabase).
     Sans offre neuve, les offres reconditionnées tiennent lieu d'offres (titre suivi de la mention « reconditionné »,
@@ -1278,7 +1299,7 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
         shipping = o.get("sh")
         return o["p"], shipping if shipping is not None and shipping >= 0 else float("inf"), o["m"]
 
-    active = list({(o["m"], o["c"]): o for o in sorted(active, key=base_order, reverse=True)}.values())
+    active = trim_marketplace(list({(o["m"], o["c"]): o for o in sorted(active, key=base_order, reverse=True)}.values()))
     new = sorted((o for o in active if o["c"] == "new"), key=base_order)
     refurb_only = not new
     if refurb_only:
@@ -1295,8 +1316,10 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
     # Titre : le plus complet des offres neuves (à égalité, celui de la moins chère)
     # Offres d'une boutique d'un autre pays (A, « ext ») : leur titre n'est pris qu'à défaut (autre langue).
     # Titre coupé par la boutique (feed_title_fixer) : pris seulement à défaut d'un titre entier.
-    pick = max(new, key=lambda o: (not o.get("ext"), not o.get("tc"), title_score(o["t"], o["b"]), -o["p"]))
-    title = tidy_title(pick["t"] or best["t"] or "", pick["b"] or best["b"])
+    # Vendeur tiers (« mp ») : titre, marque, catégorie et photo de l'enseigne d'abord.
+    pick = max(new, key=lambda o: ("mp" not in o, not o.get("ext"), not o.get("tc"), title_score(o["t"], o["b"]), -o["p"]))
+    face = next((o for o in new if "mp" not in o), best)
+    title = tidy_title(pick["t"] or best["t"] or "", pick["b"] or face["b"])
     if refurb_only and not _REFURB_WORD.search(title):
         title = f"{title} ({REFURB_LABEL.get(market, REFURB_LABEL['uk'])})"
     # Prix barré gardé seulement s'il est crédible : ni boutique « toujours en promo », ni flux ancien. Avant le 22/12, il
@@ -1308,18 +1331,20 @@ def build_product(key: str, offers: list[dict], today: str, market: str = "fr") 
     refurb = [o["p"] for o in active if o["c"] == "refurbished"]
     disc = bool(crossed(best) and best["o"] > best["p"] and not refurb_only)
     row = {
-        "ean": key, "title": title, "brand": best["b"], "category": best["cat"], "image_url": best["i"],
-        "offers_count": len(new), "merchants_count": len({o["m"] for o in new}),
+        "ean": key, "title": title, "brand": face["b"], "category": face["cat"], "image_url": face["i"],
+        # « Darty » et « Darty Marketplace » : une seule boutique
+        "offers_count": len(new), "merchants_count": len({o["m"].removesuffix(tp.MP) for o in new}),
         "min_price": best["p"], "max_price": max(o["p"] for o in new), "old_price": best["o"] if disc else None,
         "refurbished_min_price": min(refurb) if refurb else None, "best_merchant": best["n"],
         "deal_ok": disc,
         **price_trend(best["p"], best.get("h")),
     }
     doc = {
-        "k": key, "t": title, "b": best["b"], "i": best["i"], "cat": best["cat"],
+        "k": key, "t": title, "b": face["b"], "i": face["i"], "cat": face["cat"],
         "d": next((o["d"] for o in sorted(active, key=lambda o: (bool(o.get("ext")), o["p"])) if o.get("d")), None),
         "o": [{"id": f"{o['m']}-{o['c'][0]}", "m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "op": crossed(o),
-               "c": o["c"], "u": o["u"], "f": o["f"], "h": o["h"], **({"sh": o["sh"]} if o.get("sh") is not None else {})}
+               "c": o["c"], "u": o["u"], "f": o["f"], "h": o["h"], **({"sh": o["sh"]} if o.get("sh") is not None else {}),
+               **({"mp": o["mp"]} if "mp" in o else {})}         # vendeur tiers : son nom, vide s'il est inconnu
               for o in sorted(active, key=lambda o: o["p"])],
         # Vendu seulement par des boutiques d'un autre pays : titre dans leur langue (render.ts, robots de la fiche)
         **({"ext": True} if all(o.get("ext") for o in active) else {}),
@@ -1348,6 +1373,7 @@ def offers_from_doc(doc: dict, merchant_key: str, condition: str) -> list[dict]:
     # « bidon » et des titres encodés (offres de PCHUB reprises pendant la protection d'un flux effondré).
     return [{"m": o["m"], "n": o["n"], "a": o["a"], "p": o["p"], "o": o["op"], "s": True, "c": o["c"], "h": o["h"],
              **({"sh": o["sh"]} if o.get("sh") is not None else {}), **({"ext": True} if doc.get("ext") else {}),
+             **({"mp": o["mp"]} if "mp" in o else {}),
              "x": None, "u": o["u"], "f": o["f"], "t": tp.unescape_text(doc["t"] or ""),
              "b": tp.unescape_text(doc["b"]) if doc.get("b") else doc.get("b"), "i": doc["i"], "cat": doc["cat"],
              "d": doc.get("d")}
@@ -1373,7 +1399,7 @@ def second_try(fn, feed):
 def feeds_alert(failed: list, total: int, late: set) -> bool:
     """Relevé à signaler en échec : panne générale, grande boutique (track_prices.PERIMETER), ou boutique illisible depuis
     plusieurs jours (late, voir FAILED_DAYS). Une petite boutique manquée un soir garde simplement ses prix de la veille."""
-    return len(failed) > FAILED_SHARE_MAX * total or any(not f.synthetic_ok or f.feed_id in late for f in failed)
+    return len(failed) > FAILED_SHARE_MAX * total or any(not (f.synthetic_ok or f.marketplace) or f.feed_id in late for f in failed)
 
 
 def late_feeds(failed: list) -> set:
@@ -1642,7 +1668,7 @@ def main():
           f"(une langue par boutique et par marché)")
     ships = load_ships()
     home = {(f.awin_mid, f.market) for f in feeds}
-    reach = {f.feed_id: reach_markets(f.market, f.currency, f.awin_mid, ships, home) for f in feeds}
+    reach = {f.feed_id: [f.market] if f.marketplace else reach_markets(f.market, f.currency, f.awin_mid, ships, home) for f in feeds}
     ext = [(f.merchant_key, m) for f in feeds for m in reach[f.feed_id][1:]]
     print(f"Pays de livraison : {len(ships)} boutiques connues ; {len(ext)} affichages sur un autre marché en euros "
           f"({ {m: sum(1 for _, x in ext if x == m) for m in EUR_MARKETS} })")
@@ -1657,11 +1683,14 @@ def main():
             return feed, set()
     with ThreadPoolExecutor(max_workers=6) as ep:
         owners: dict[str, dict[str, set]] = defaultdict(lambda: defaultdict(set))
-        for f, eans in ep.map(eans_of, feeds):
+        for f, eans in ep.map(eans_of, [f for f in feeds if not f.marketplace]):
             for m in reach[f.feed_id]:
                 for e in eans:
                     owners[m][e].add(f.merchant_key)
     prefer = {m: frozenset(e for e, who in d.items() if len(who) >= 2) for m, d in owners.items()}
+    # Places de marché : codes-barres vendus par une boutique en France, ou qui l'étaient chez une enseigne depuis moins de 30 jours
+    # (épuisés chez elle, encore vendus par des tiers).
+    sought = frozenset(owners["fr"]) | {v["k"] for f in tp.PERIMETER for v in (r2_get_json(f"{PREFIX}/state/{f.feed_id}.json.gz") or {}).values()}
     del owners
     print("Produits comparables (EAN chez ≥ 2 boutiques) :", {m: len(v) for m, v in prefer.items()})
 
@@ -1670,7 +1699,7 @@ def main():
         prev = r2_get_json(f"{PREFIX}/state/{feed.feed_id}.json.gz") or {}
         keep = frozenset(aw for aw, v in prev.items() if not v.get("x"))     # retenues au relevé précédent
         wanted = frozenset().union(*(prefer.get(m, frozenset()) for m in reach[feed.feed_id]))
-        return feed, tp.download_feed(feed, wanted, keep), prev
+        return feed, tp.download_feed(feed, wanted, keep, sought), prev
 
     pool = ThreadPoolExecutor(max_workers=4)
     futures = [(f, pool.submit(second_try, fetch, f)) for f in feeds]
@@ -1728,12 +1757,13 @@ def main():
                         "p": st["p"], "o": st["o"], "s": st["s"], "c": st["c"], "h": st["h"], "x": None,
                         "u": url, "f": feed.last_imported, "t": name, "b": o["brand"], **({"tc": True} if cut else {}),
                         "i": o["image_url"], "cat": o["merchant_category"], "d": o["description"],
-                        **({"ext": True} if m != feed.market else {}),
+                        **({"ext": True} if m != feed.market else {}), **({"mp": o["seller"]} if feed.marketplace else {}),
                         # Frais de port : seulement sur le marché du flux (ceux d'une boutique étrangère valent pour son pays)
                         **({"sh": st["sh"]} if st.get("sh") is not None and m == feed.market else {}),
                     })
             feeds_rows.append({"feed_id": feed.feed_id, "merchant_key": feed.merchant_key,
-                               "merchant_name": feed.merchant_name or feed.merchant_key, "awin_mid": feed.awin_mid,
+                               # Place de marché : comptée avec son enseigne (nombre de boutiques affiché)
+                               "merchant_name": (feed.merchant_name or feed.merchant_key).removesuffix(" Marketplace"), "awin_mid": feed.awin_mid,
                                "market": feed.market, "currency": feed.currency, "last_imported": feed.last_imported,
                                "offers": len(incoming), "updated_at": run_start})
             more = f" + {','.join(reach[feed.feed_id][1:])}" if len(reach[feed.feed_id]) > 1 else ""
@@ -1790,7 +1820,8 @@ def main():
             prev = existing.get((m, k))
             rayon = rayon_of[(m, k)] = guess_rayon(p["row"], prev["rayon"] if prev else None, rules, best["m"] if best else None)
             mid = mid_of[(m, k)] = best["a"] if best else None
-            args_v = (p["row"], rates_by_rayon.get((mid, rayon), rates_default.get(mid)), rayon, eur[m], m,
+            own_pct = rates_default.get((mid, "mp")) if best and "mp" in best else None
+            args_v = (p["row"], own_pct or rates_by_rayon.get((mid, rayon), rates_default.get(mid)), rayon, eur[m], m,
                       demand, prev.get("sous") if prev else None, mid)
             stale = STALE_FEED_FACTOR if best and best.get("f") and best["f"] < stale_cut else 1.0
             value[(m, k)] = product_value(*args_v) * stale
@@ -2095,16 +2126,18 @@ def load_demand() -> dict:
 
 
 def load_rates() -> tuple[dict, dict]:
-    """Taux de commission (%) par (boutique Awin, rayon) et taux par défaut de chaque boutique (groupe DEFAULT)."""
+    """Taux de commission (%) par (boutique Awin, rayon) et taux par défaut de chaque boutique (groupe DEFAULT) ; ceux de ses
+    vendeurs tiers sous la clé (boutique, "mp") quand ils ont leur groupe (Darty, Fnac)."""
     by_rayon, default = {}, {}
     for offset in range(0, 100_000, 1000):
         page = tp._sb("GET", f"merchant_rayon_rates?select=awin_mid,rayon,pct&order=awin_mid,rayon&limit=1000&offset={offset}")
         by_rayon.update({(r["awin_mid"], r["rayon"]): float(r["pct"]) for r in page if r["pct"] is not None})
         if len(page) < 1000:
             break
-    for r in tp._sb("GET", "merchant_commissions?select=awin_mid,pct&group_code=eq.DEFAULT&kind=eq.percentage&limit=5000"):
+    for r in tp._sb("GET", "merchant_commissions?select=awin_mid,group_code,pct&group_code=in.(DEFAULT,MARKETPLACE,NON_ADH_MARKETPLACE)"
+                           "&kind=eq.percentage&limit=5000"):
         if r["pct"] is not None:
-            default[r["awin_mid"]] = float(r["pct"])
+            default[r["awin_mid"] if r["group_code"] == "DEFAULT" else (r["awin_mid"], "mp")] = float(r["pct"])
     return by_rayon, default
 
 

@@ -57,6 +57,7 @@ class Feed:
     products: int = 0                            # nombre de produits annoncé par la liste Awin
     last_imported: str | None = None             # date du dernier import Awin du flux
     language: str = "fr"                         # langue demandée au téléchargement du flux
+    marketplace: bool = False                    # vendeurs tiers d'une enseigne (MARKETPLACES)
 
 
 # Périmètre initial : produits vendus par l'enseigne elle-même (pas de place de marché).
@@ -67,6 +68,17 @@ PERIMETER = (
     # CD et DVD : ~115 000 lignes sur 147 000, hors cible.
     Feed(116908, "fnac-fr", 12665, exclude_category_prefixes=("Musique", "DVD"), merchant_name="Fnac"),
 )
+
+# Places de marché de ces trois enseignes (22/12) : 5,8 millions de lignes, laissées de côté au départ faute de place en base ; les
+# offres sont depuis dans R2. ChatGPT retient le prix le plus bas, vendeurs tiers compris (essai du 19/12). Lignes neuves
+# dont le code-barres est vendu par une boutique du catalogue seulement (download_feed, only) ; prix invraisemblables
+# écartés par catalog_sync.build_product. Commission : 3 % chez Darty et Fnac, taux du rayon chez Rue du Commerce.
+MP = "-mp"                                       # fin de merchant_key : « darty-fr-mp », même enseigne que « darty-fr »
+MARKETPLACES = tuple(
+    Feed(fid, key + MP, mid, merchant_name=f"{name} Marketplace", marketplace=True)
+    for key, mid, name, fids in (("darty-fr", 7735, "Darty", (116518, 116519, 116520)),
+                                 ("fnac-fr", 12665, "Fnac", (116912, 116913, 116914)),
+                                 ("rue-du-commerce", 6901, "Rue du Commerce", (85641, 95556))) for fid in fids)
 
 # ── Tous les autres partenaires (docs/PLAN-REORIENTATION.md §0.4 quater) ────
 # Construits chaque nuit depuis la liste des flux Awin des programmes rejoints.
@@ -100,6 +112,11 @@ FEED_COLUMNS = (
     "aw_product_id,product_name,brand_name,ean,product_GTIN,search_price,product_price_old,currency,"
     "in_stock,merchant_category,category_name,merchant_deep_link,merchant_image_url,aw_image_url,description,delivery_cost"
 )
+# Vendeurs de seconde main (« Fnac 2nde vie », « Darty Occasion », momox…) : articles déclarés neufs, écartés par prudence (22/12)
+USED_SELLER = re.compile(r"occas|2nde|second|recondi|refurb|momox|troc|cash|r[ée]tro", re.IGNORECASE)
+# custom_4 : nom du vendeur (Darty, Fnac)
+MARKETPLACE_COLUMNS = ("aw_product_id,product_name,brand_name,ean,product_GTIN,search_price,currency,in_stock,condition,"
+                       "merchant_category,merchant_deep_link,merchant_image_url,delivery_cost,custom_4")
 SITE = "https://mygoodpick.net"
 INDEXNOW_KEY = "e2f569046b3da5ad02dbfbd17528d111"  # public : servi à {SITE}/{clé}.txt
 INDEXNOW_MARKETS = ("fr", "uk", "de", "us", "it", "es")    # marchés indexés (src/lib/markets.ts, SITES indexable)
@@ -306,6 +323,7 @@ def row_to_offer(row: dict, feed: Feed) -> dict | None:
         "merchant_category": category or None,
         "description": clean_description(row.get("description")),
         "shipping": ship,
+        **({"seller": unescape_text((row.get("custom_4") or "").strip())[:40]} if feed.marketplace else {}),
     }
 
 
@@ -374,11 +392,13 @@ def feed_eans(feed: Feed) -> set[str]:
     return out
 
 
-def download_feed(feed: Feed, prefer: frozenset | set = frozenset(), keep: frozenset | set = frozenset()) -> dict[str, dict]:
+def download_feed(feed: Feed, prefer: frozenset | set = frozenset(), keep: frozenset | set = frozenset(),
+                  only: frozenset | set = frozenset()) -> dict[str, dict]:
+    """only : codes-barres gardés d'une place de marché (les autres lignes ne sont pas analysées)."""
     url = (
         f"https://productdata.awin.com/datafeed/download/apikey/{AWIN_PRODUCTDATA_KEY}"
         f"/fid/{feed.feed_id}/format/csv/language/{feed.language}/delimiter/%2C/compression/gzip"
-        f"/adultcontent/1/columns/{quote(FEED_COLUMNS, safe='')}/"
+        f"/adultcontent/1/columns/{quote(MARKETPLACE_COLUMNS if feed.marketplace else FEED_COLUMNS, safe='')}/"
     )
     offers: dict[str, dict] = {}
     if rakuten.is_rakuten(feed.awin_mid):           # annonceur Rakuten : lignes aux colonnes Awin (rakuten.py)
@@ -390,6 +410,10 @@ def download_feed(feed: Feed, prefer: frozenset | set = frozenset(), keep: froze
         with urllib.request.urlopen(url, timeout=300) as resp:
             reader = csv.DictReader(io.TextIOWrapper(gzip.GzipFile(fileobj=resp), encoding="utf-8", errors="replace"))
             for row in reader:
+                if feed.marketplace and (row["condition"] != "new" or USED_SELLER.search(row["custom_4"] or "")
+                                         or REFURBISHED_NAME.search(row["product_name"] or "")
+                                         or (normalize_ean(row["ean"]) or normalize_ean(row["product_GTIN"])) not in only):
+                    continue
                 o = row_to_offer(row, feed)
                 if o:
                     offers[o["aw_product_id"]] = o
@@ -406,13 +430,13 @@ def slugify(name: str) -> str:
 
 
 def build_perimeter() -> list[Feed]:
-    """Flux principaux (PERIMETER) + tous les flux des autres programmes rejoints (liste Awin)."""
+    """Flux principaux (PERIMETER), leurs places de marché + tous les flux des autres programmes rejoints (liste Awin)."""
     url = f"https://productdata.awin.com/datafeed/list/apikey/{AWIN_PRODUCTDATA_KEY}"
     with urllib.request.urlopen(url, timeout=120) as r:
         rows = list(csv.DictReader(io.StringIO(r.read().decode("utf-8", "replace"))))
     by_fid = {int(x["Feed ID"]): x for x in rows if (x.get("Feed ID") or "").isdigit()}
     feeds = [Feed(**{**f.__dict__, "last_imported": (by_fid.get(f.feed_id, {}).get("Last Imported") or "")[:10] or None})
-             for f in PERIMETER]
+             for f in PERIMETER + MARKETPLACES]
     partners = []
     # Flux « test » écarté seulement si la boutique en a un autre (28/11 : Geepas et Body Body n'ont qu'un flux, nommé
     # « AwinTest » / « Awin Feed Test », qui est leur vrai catalogue).
