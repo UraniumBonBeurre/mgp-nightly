@@ -41,7 +41,7 @@ jobs:
       - name: Check only
         if: inputs.check
         run: |
-          python3 -c "import catalog_sync, track_prices; import sys; sys.path.insert(0, 'scripts'); import awin_sync, awin_promotions, awin_commissions, classify_categories, classify_rayons, ship_zones, forecast, demand, pin_visuals, site_check, local_db"
+          python3 -c "import catalog_sync, track_prices; import sys; sys.path.insert(0, 'scripts'); import awin_sync, awin_promotions, awin_commissions, classify_categories, classify_rayons, ship_zones, forecast, demand, pin_visuals, site_check, local_db, search_index"
           for k in NEXT_PUBLIC_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY AWIN_PRODUCTDATA_KEY AWIN_API_TOKEN AWIN_PUBLISHER_ID R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET_NAME GOOGLE_AI_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
             [ -n "${!k}" ] || { echo "secret manquant : $k"; exit 1; }
           done
@@ -238,6 +238,17 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
 
+      # Recherche, filtres et listes des rayons : un fichier par marché, lu par le Worker à la place de Supabase (27/12)
+      - name: Search files
+        id: search
+        if: ${{ always() && !inputs.check && steps.base.outcome == 'success' }}
+        run: python3 scripts/search_index.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
       # Réponses aux requêtes des pages (rayons, accueil, taux), lues par le Worker tant que Supabase refuse l'accès
       - name: Page answers
         id: answers
@@ -287,6 +298,7 @@ jobs:
           [ "$S_PINS" = failure ] && f="$f, visuels Pinterest"
           [ "$S_DUELS" = failure ] && f="$f, comparaisons de modèles"
           [ "$S_SHOWCASE" = failure ] && f="$f, vitrine des rayons"
+          [ "$S_SEARCH" = failure ] && f="$f, recherche et filtres (fichiers de la veille gardés)"
           [ "$S_ANSWERS" = failure ] && f="$f, réponses pour les pages du site"
           [ "$S_SAVE" = failure ] && f="$f, copie de la base"
           if [ "$S_CATALOG" = failure ] || [ -z "$f" ]; then
@@ -298,6 +310,7 @@ jobs:
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${msg}" > /dev/null
         env:
           S_CATALOG: ${{ steps.catalog.outcome }}
+          S_SEARCH: ${{ steps.search.outcome }}
           S_ANSWERS: ${{ steps.answers.outcome }}
           S_SAVE: ${{ steps.save.outcome }}
           S_SHOWCASE: ${{ steps.showcase.outcome }}
