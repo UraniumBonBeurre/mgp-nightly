@@ -238,10 +238,11 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
 
-      # Recherche, filtres et listes des rayons : un fichier par marché, lu par le Worker à la place de Supabase (27/12)
+      # Recherche, filtres et listes des rayons : un fichier par marché, lu par le Worker à la place de Supabase (27/12) ;
+      # refaits aussi par le lancement « check », d'après la dernière copie de la base
       - name: Search files
         id: search
-        if: ${{ always() && !inputs.check && steps.base.outcome == 'success' }}
+        if: ${{ always() && steps.base.outcome == 'success' }}
         run: python3 scripts/search_index.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
