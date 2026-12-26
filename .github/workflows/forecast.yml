@@ -1,5 +1,6 @@
 # ══════════════════════════════════════════════════════════════════════════════
-# forecast.yml — Prévision des revenus recalculée chaque heure (scripts/forecast.py, ~10 s)
+# forecast.yml — Chaque heure : visites, clics et ventes versés dans la base du relevé, prévision des revenus (scripts/forecast.py)
+# et chiffres du tableau de bord (26/12 : Supabase coupé, voir scripts/local_db.py)
 #
 # Dépôt public mgp-nightly (minutes illimitées), copié depuis le dépôt privé par sync_jobs.yml : ne pas modifier ici.
 # Lancé chaque heure par le Worker Cloudflare (worker/src/cron.ts), sauf pendant le relevé de nuit (qui la recalcule).
@@ -11,19 +12,58 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: forecast
-  cancel-in-progress: true
+  group: nightly              # même base que le relevé de nuit : jamais en même temps
+  cancel-in-progress: false
+
+env:
+  NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:8000
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
 
 jobs:
   forecast:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Revenue forecast
-        run: python3 scripts/forecast.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+      - name: Install boto3 (R2)
+        run: pip install --quiet boto3
+      - name: Start database
+        run: python3 scripts/local_db.py start > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
         env:
-          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      - name: Site events
+        run: python3 scripts/local_db.py events > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      - name: Sync Awin sales and clicks
+        continue-on-error: true
+        run: python3 scripts/awin_sync.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
           AWIN_API_TOKEN: ${{ secrets.AWIN_API_TOKEN }}
           AWIN_PUBLISHER_ID: ${{ secrets.AWIN_PUBLISHER_ID }}
+      - name: Revenue forecast
+        continue-on-error: true
+        run: python3 scripts/forecast.py > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          AWIN_API_TOKEN: ${{ secrets.AWIN_API_TOKEN }}
+          AWIN_PUBLISHER_ID: ${{ secrets.AWIN_PUBLISHER_ID }}
+      - name: Dashboard answers
+        run: python3 scripts/local_db.py stats > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      - name: Save database
+        run: python3 scripts/local_db.py save-hour > out.log 2>&1 || { tail -n 40 out.log; exit 1; }
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}

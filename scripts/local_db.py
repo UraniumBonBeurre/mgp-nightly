@@ -8,8 +8,10 @@ d'une nuit à l'autre. Le compartiment R2 étant public, la copie est chiffrée 
 ni e-mail ni identifiant de visiteur.
 
     python3 scripts/local_db.py start     # démarre la base et y charge la copie de la veille
-    python3 scripts/local_db.py answers   # réponses aux requêtes des pages, lues par le Worker si Supabase refuse (worker/src/backup.ts)
-    python3 scripts/local_db.py save      # renvoie la copie dans R2
+    python3 scripts/local_db.py events    # verse les visites, clics, robots et ventes déposés par le Worker dans R2 (26/12)
+    python3 scripts/local_db.py answers   # réponses aux requêtes des pages, lues par le Worker avant Supabase (worker/src/backup.ts)
+    python3 scripts/local_db.py stats     # réponses du tableau de bord seulement (chaque heure)
+    python3 scripts/local_db.py save      # renvoie la copie dans R2, la précédente gardée ; « save-hour » : sans toucher à la précédente
 """
 
 import gzip
@@ -30,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from settings import R2_ACCESS_KEY_ID, R2_ACCOUNT_ID, R2_BUCKET_NAME, R2_SECRET_ACCESS_KEY, SUPABASE_KEY  # noqa: E402
 
 COPY, PREVIOUS = "db/base.enc", "db/base-prev.enc"
+QUEUE, DONE = "db/ev/", Path("events-done.json")
 API = "http://127.0.0.1:8000/rest/v1/"
 MIN_PRODUCTS = 100_000          # copie manifestement incomplète : jamais enregistrée par-dessus la bonne
 NGINX = """events {} http { client_max_body_size 100m; server { listen 127.0.0.1:8000; location /rest/v1/ {
@@ -53,8 +56,9 @@ def crypt(src: str, dst: str, *mode: str):
         env={**os.environ, "DB_PASS": SUPABASE_KEY})
 
 
-def call(path: str, body: str | None = None):
-    req = urllib.request.Request(API + path, data=body.encode() if body is not None else None, headers={"Content-Type": "application/json"})
+def call(path: str, body: str | None = None, prefer: str = ""):
+    req = urllib.request.Request(API + path, data=body.encode() if body is not None else None,
+                                 headers={"Content-Type": "application/json", **({"Prefer": prefer} if prefer else {})})
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.read()
 
@@ -87,7 +91,24 @@ def start():
     sys.exit("la base du relevé ne répond pas")
 
 
-def save():
+def events():
+    s3 = r2()
+    keys = sorted(o["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=R2_BUCKET_NAME, Prefix=QUEUE) for o in page.get("Contents", []))
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        items = list(pool.map(lambda k: json.loads(s3.get_object(Bucket=R2_BUCKET_NAME, Key=k)["Body"].read()), keys))
+    refused = 0
+    for e in items:
+        try:
+            for _ in range(e["n"]):
+                call(e["path"], json.dumps(e["body"]), "resolution=merge-duplicates,return=minimal")
+        except urllib.error.HTTPError as err:
+            refused += 1
+            print(f"  ⚠ {err.code} {e['path']}")
+    DONE.write_text(json.dumps(keys))          # effacés par save(), une fois la base enregistrée
+    print(f"Événements versés : {len(keys) - refused} sur {len(keys)}")
+
+
+def save(keep_previous: bool = True):
     n = json.loads(call("rpc/db_usage", "{}"))["products"]
     if n < MIN_PRODUCTS:
         sys.exit(f"{n} produits seulement : copie de la veille gardée")
@@ -95,8 +116,12 @@ def save():
     run("docker", "cp", "db:/tmp/new.dump", "new.dump")
     crypt("new.dump", "new.enc", "-e")
     s3 = r2()
-    s3.copy_object(Bucket=R2_BUCKET_NAME, Key=PREVIOUS, CopySource={"Bucket": R2_BUCKET_NAME, "Key": COPY})
+    if keep_previous:
+        s3.copy_object(Bucket=R2_BUCKET_NAME, Key=PREVIOUS, CopySource={"Bucket": R2_BUCKET_NAME, "Key": COPY})
     s3.upload_file("new.enc", R2_BUCKET_NAME, COPY)
+    done = json.loads(DONE.read_text()) if DONE.exists() else []
+    for i in range(0, len(done), 1000):
+        s3.delete_objects(Bucket=R2_BUCKET_NAME, Delete={"Objects": [{"Key": k} for k in done[i:i + 1000]], "Quiet": True})
     print(f"Copie de la base enregistrée : {n} produits, {Path('new.enc').stat().st_size / 1048576:.0f} Mo")
 
 
@@ -114,7 +139,7 @@ def dated(path: str, now: datetime) -> str:
     return re.sub(r"\{([dt])([+-]\d+)\}", sub, path)
 
 
-def answers():
+def answers(*lists: str):
     s3, now = r2(), datetime.now(timezone.utc)
 
     def r2_json(key: str) -> dict:
@@ -125,7 +150,7 @@ def answers():
         return json.loads(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
 
     # Requêtes des pages, relevées une fois en rendant tout le site ; [adresse, corps ou null]
-    queries = [(p, b) for p, b in json.loads(s3.get_object(Bucket=R2_BUCKET_NAME, Key=answer_key("queries"))["Body"].read())]
+    queries = [(p, b) for name in lists for p, b in json.loads(s3.get_object(Bucket=R2_BUCKET_NAME, Key=answer_key(name))["Body"].read())]
     # Vitrine de l'accueil et des soldes : produits choisis cette nuit (scripts/showcase.py). {ean:…} → leurs codes, dans l'ordre du Worker
     front = {}
     for m in ("fr", "uk", "us", "de", "it", "es"):
@@ -144,7 +169,7 @@ def answers():
         path = dated(path, now)
         while True:
             try:
-                raw = call(path, body)
+                raw = call(path, dated(body, now).replace("%3A", ":") if body else body)
             except urllib.error.HTTPError as e:
                 return f"{e.code} {path[:120]}"
             s3.put_object(Bucket=R2_BUCKET_NAME, Key=answer_key(path, body), Body=raw, ContentType="application/json", CacheControl="no-store")
@@ -161,4 +186,5 @@ def answers():
 
 
 if __name__ == "__main__":
-    {"start": start, "answers": answers, "save": save}[sys.argv[1]]()
+    {"start": start, "events": events, "answers": lambda: answers("queries", "stats"), "stats": lambda: answers("stats"),
+     "save": save, "save-hour": lambda: save(False)}[sys.argv[1]]()
